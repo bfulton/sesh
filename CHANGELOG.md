@@ -62,10 +62,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The error for a storage URL that can't be parsed no longer shows the URL,
   which can hold a password.
 - Secrets are also replaced in changed files that `.gitattributes` calls
-  binary though they are text, in text that isn't UTF-8, and whatever git is
-  set to: with some settings, such as `diff.noprefix`, sesh missed them.
-- Restoring a session from someone else's sesh server no longer sends that
-  server the token that gives access to your own vault.
+  binary though they are text, in text in encodings such as Latin-1, and
+  whatever git is set to: with some settings, such as `diff.noprefix`, sesh
+  missed them.
+- Restoring a session by its share token from someone else's sesh server no
+  longer sends that server the token that gives access to your own vault.
 - A sesh server no longer tells anyone who asks which vaults it has and how
   many sessions are in each. It showed neither keys nor contents.
 
@@ -77,7 +78,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   everything before that from your vault, with the uncommitted work and the
   large tool outputs. `sesh sync` did the same with an older copy of a session,
   on another computer or from a backup. What only the last save has now stays,
-  uncommitted work until there are changes or a commit here.
+  uncommitted work until there are new changes or a commit here.
 - What you committed in a cloud session and didn't push is saved too. sesh took
   the last commit in such a clone for a pushed one, so neither that commit nor
   the changes on top of it could be restored anywhere else.
@@ -85,9 +86,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   as `diff.noprefix`, `diff.external` or `color.ui`, it was saved in a form
   that can't be.
 - Files that Git LFS keeps are saved with their content, not only its pointer.
-- If the changed files come to more than 64 MB, the largest are left out, and
-  the save names them. A single huge file kept the whole session from being
-  saved to a sesh server.
+- If the changes come to more than 64 MB, the largest are left out, and the
+  save names them. A single huge file kept the whole session from being saved
+  to a sesh server.
+- Work in a submodule, or in another repository inside the project, still isn't
+  saved, but the save and the restore now say so.
 - Saving no longer adds to the repository's `.git`, where every turn left a
   copy of each changed file.
 - Uncommitted work in which a file and a folder swapped places can be restored,
@@ -116,13 +119,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   uncommitted work, and no longer loads its history a second time.
 - After a change of storage, `sesh sync` saves every session to the new one.
   It skipped those it had saved to the old one. It also saves again what the
-  storage has lost.
+  storage has lost, and fails if it can't tell.
 - Something else that answers for a sesh server, such as a login page or a
   redirect, no longer counts as a save.
 - A save to a sesh server no longer fails after 60 seconds, which a long
-  session can need on a slow connection.
+  session can need on a slow connection. Only a connection that stands still
+  for two minutes is given up, also one to S3, which could hold up every other
+  save for a quarter of an hour.
+- When `/sesh save` takes longer than the three minutes Claude Code gives it,
+  it says so. Claude was told that the plugin isn't enabled.
 - A folder as storage can be a symbolic link; `list`, `search` and `restore`
-  found nothing there. If the folder is gone, such as when its disk isn't
+  found nothing there. It can also be a disk of its own, with a `lost+found`
+  that can't be read. If the folder is gone, such as when its disk isn't
   mounted, sesh says so instead of starting an empty one.
 - `sesh sync` saves what was added to a session while the plugin was saving
   it. It took that for saved.
@@ -147,6 +155,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   failed. It said only that Go isn't installed.
 - `/sesh save` refuses an argument. It ignored the name of another session, and
   showed the share token of the one it ran in.
+- `sesh restore` takes a share token with the punctuation copied around it, and
+  says so if there is a mistake in one. It looked for a title like it.
 - On Windows, a folder works as storage, which is what `sesh init` sets up by
   default.
 

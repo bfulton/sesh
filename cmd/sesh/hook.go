@@ -118,6 +118,10 @@ const skillName = "sesh:sesh"
 // within the 180 s Claude Code gives its hook.
 const skillScanBudget = 2 * time.Minute
 
+// skillTime is how long a /sesh command may take. Claude Code gives its hook
+// 180 s, and then passes on nothing it printed. Tests lower it.
+var skillTime = 170 * time.Second
+
 // hookSkill runs the /sesh command in ev and returns its name and output,
 // errors included. The command arrives as the hook's command_args, data
 // rather than a shell command line, so nothing typed or pasted after /sesh
@@ -128,8 +132,24 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	if f := strings.Fields(ev.CommandArgs); len(f) > 0 {
 		cmd, rest = f[0], strings.Join(f[1:], " ")
 	}
+	done := make(chan string, 1)
+	go func() { done <- runSkill(ev, cmd, rest) }()
+	select {
+	case output = <-done:
+		return cmd, output
+	case <-time.After(skillTime):
+	}
+	output = fmt.Sprintf("sesh: /sesh %s isn't done after %s, and Claude Code waits no longer", cmd, skillTime)
+	if cmd == "save" {
+		output += ". The plugin saves the session in the background when this turn ends; /sesh status shows how that went"
+	}
+	return cmd, output + "\n"
+}
+
+// runSkill returns what the /sesh command cmd prints, with the argument rest.
+func runSkill(ev hookInput, cmd, rest string) string {
 	if err := checkVault(); err != nil {
-		return cmd, fmt.Sprintf("sesh: %v\n", err)
+		return fmt.Sprintf("sesh: %v\n", err)
 	}
 	// An argument can mean another session or vault than these act on.
 	if rest != "" && (cmd == "save" || cmd == "status" || cmd == "list") {
@@ -137,7 +157,7 @@ func hookSkill(ev hookInput) (cmd, output string) {
 		if cmd == "save" {
 			msg += ": it saves this session. To save another one, run sesh save -session ID in a terminal"
 		}
-		return cmd, msg + "\n"
+		return msg + "\n"
 	}
 	var b strings.Builder
 	var err error
@@ -172,7 +192,7 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	if err != nil {
 		fmt.Fprintln(&b, "sesh:", err)
 	}
-	return cmd, b.String()
+	return b.String()
 }
 
 // hookRestore restores a session into a cloud session in two steps. Hook

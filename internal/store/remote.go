@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // Remote is a store on a sesh server (see package server). Objects are sent
@@ -25,14 +24,6 @@ type Remote struct {
 	Token  string // bearer token; derived from the vault key for vault owners
 	Client *http.Client
 }
-
-// transport limits the wait for a server's answer, not the whole request: an
-// archive can be large, and the connection slow.
-var transport = func() *http.Transport {
-	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.ResponseHeaderTimeout = time.Minute
-	return t
-}()
 
 // errNoServer is the error for an answer that a sesh server doesn't give, such
 // as the login page of a proxy in front of it.

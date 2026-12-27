@@ -307,6 +307,30 @@ func TestSkillSaveTakesWorkingCopy(t *testing.T) {
 	}
 }
 
+// Of a /sesh command that takes longer than its hook may, Claude Code would
+// pass on nothing.
+func TestSkillTakesTooLong(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file locks")
+	}
+	_, write := syncHome(t)
+	ev := hookInput{SessionID: "aaaaaaaa-1", TranscriptPath: write("aaaaaaaa-1", "Question"), Cwd: t.TempDir(), CommandName: skillName, CommandArgs: "save"}
+	defer func(d time.Duration) { skillTime = d }(skillTime)
+	skillTime = 100 * time.Millisecond
+	_, unlock := lockSaves(t.Context())
+	out := skill(t, ev)
+	unlock()
+	if !strings.Contains(out, "/sesh save isn't done after 100ms") || !strings.Contains(out, "in the background") {
+		t.Errorf("/sesh save during another save: %q", out)
+	}
+	// Here, unlike in the hook's process, the save goes on.
+	for s := loadState(statePath())["aaaaaaaa-1"]; s.Last == nil && s.Failed == ""; s = loadState(statePath())["aaaaaaaa-1"] {
+		time.Sleep(10 * time.Millisecond)
+	}
+	_, unlock = lockSaves(t.Context())
+	unlock()
+}
+
 // Only redact=off saves secrets as they are.
 func TestRedactSetting(t *testing.T) {
 	fake := "ghp_" + strings.Repeat("aB3dE5gH7j", 4)[:36] // made at run time

@@ -700,6 +700,31 @@ func TestInitAWSReplacesDeadKey(t *testing.T) {
 	}
 }
 
+// A vault in a bucket made by hand gets an IAM user of its own, and stays
+// where it is, however its place was written.
+func TestInitAWSInPlace(t *testing.T) {
+	for _, slash := range []string{"", "/"} {
+		f := setupFakeAWS(t, 0)
+		claudeEnv(t, false, false)
+		f.addBucket("mine", f.region, f.account, true)
+		byHand := map[string]string{
+			"SESH_AWS_ACCESS_KEY_ID": "id", "SESH_AWS_SECRET_ACCESS_KEY": "made-up", "SESH_AWS_REGION": f.region,
+			"SESH_AWS_ENDPOINT_URL_S3": awsCheckEndpoint, "SESH_S3_PATH_STYLE": "1",
+		}
+		for k, v := range byHand {
+			t.Setenv(k, v)
+		}
+		mustInit(t, "-store", "s3://mine/team"+slash)
+		for k := range byHand {
+			t.Setenv(k, "")
+		}
+		out := mustInit(t, "-aws", "mine/team")
+		if storeURL() != "s3://mine/team" || strings.Contains(out, "gets a new one") || strings.Contains(out, "Sessions saved so far") {
+			t.Errorf("init -aws for s3://mine/team%s: store %s, printed\n%s", slash, storeURL(), out)
+		}
+	}
+}
+
 // AWS allows a user two access keys. A third device that asks for one is told
 // what to do, and nothing is left on it.
 func TestInitAWSKeyLimit(t *testing.T) {

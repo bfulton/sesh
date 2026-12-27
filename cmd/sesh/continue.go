@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bfulton/sesh/internal/archive"
 	"github.com/bfulton/sesh/internal/library"
@@ -196,6 +197,9 @@ func tryVaultDir() error {
 // of the store before it. It tries the store, and refuses one that doesn't
 // work. It reports whether it holds only other vaults than v.
 func setStore(ctx context.Context, cfg map[string]string, url string, v *vault.Vault) (others bool, err error) {
+	if !strings.HasPrefix(url, "file:") {
+		url = strings.TrimRight(url, "/") // the same place, by one name
+	}
 	moved := cfg["store"] != "" && cfg["store"] != url
 	if os.Getenv("SESH_AWS_ACCESS_KEY_ID") != "" {
 		delete(cfg, "aws_session_token") // it goes with the access key it came with
@@ -442,11 +446,22 @@ func save(ctx context.Context, notes string, o sesh.SaveOptions) (*sesh.SaveResu
 	return res, err
 }
 
+// nearToken matches a word about as long as a share token.
+var nearToken = regexp.MustCompile(`^[0-9a-z]{22,30}$`)
+
 // resolveToken turns a restore argument into a share token: a token itself,
 // or a session id prefix or title words looked up in the vault's catalog.
 func resolveToken(ctx context.Context, st store.Store, arg string) (token.Token, error) {
-	if t, err := token.Parse(arg); err == nil {
+	// A copied token can have the sentence's punctuation around it.
+	word := strings.TrimFunc(arg, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	t, err := token.Parse(word)
+	if err == nil {
 		return t, nil
+	}
+	// The catalog has no word like it, and asking for it would give the
+	// vault's token to the server of the one who shared this.
+	if nearToken.MatchString(word) && strings.ContainsAny(word, "0123456789") {
+		return token.Token{}, fmt.Errorf("that looks like a share token with a mistake in it: %w", err)
 	}
 	v, err := loadVault()
 	if err != nil {

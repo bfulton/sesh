@@ -69,6 +69,12 @@ func TestDir(t *testing.T) {
 		t.Skip(err)
 	}
 	Exercise(t, &Dir{Root: link})
+
+	// What else is in it doesn't matter, such as on a disk of its own.
+	root := t.TempDir()
+	os.Mkdir(filepath.Join(root, "lost+found"), 0)
+	os.Mkdir(filepath.Join(root, "caf\xe9"), 0o755) // no UTF-8, which macOS doesn't take
+	Exercise(t, &Dir{Root: root})
 }
 
 // What answers in place of a sesh server, such as the login page of a proxy in

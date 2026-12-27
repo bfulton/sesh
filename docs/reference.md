@@ -24,11 +24,11 @@ Commands, settings and formats. For how to set up and use sesh, see the [README]
 
 `TARGET` is a session id, a unique prefix of one, or a phrase from the session's title; for `sesh restore`, also a share token. `-offline` uses this device's copy of the vault without checking the store.
 
-A save replaces the session's last one, except that what only that one has stays: turns, tool outputs and memory files that the copy of the session here lacks, such as in a cloud session's new container, on another computer or in a backup. Its working copy stays too if none can be captured here, or if another device saved it and there are no changes or commits here yet. For why, see [the design](design.md#keep).
+A save replaces the session's last one, except that what only that one has stays: turns, tool outputs and memory files that the copy of the session here lacks, such as in a cloud session's new container, on another computer or in a backup. Its working copy stays too if none can be captured here, or if another device saved it and there are no new changes or commits here yet. For why, see [the design](design.md#keep).
 
 ## The /sesh command
 
-With the plugin installed, `/sesh COMMAND` runs a sesh command in any Claude Code session, and Claude shows what it printed, errors included. Each use is one model turn. Claude never runs it on its own, and nothing typed after `/sesh` reaches a shell.
+With the plugin installed, `/sesh COMMAND` runs a sesh command in any Claude Code session, and Claude shows what it printed, errors included. Each use is one model turn. Claude never runs it on its own, and nothing typed after `/sesh` reaches a shell. Claude Code gives a command three minutes; the plugin saves the session after the turn, also if `/sesh save` ran out of them.
 
 | Command | Does |
 | --- | --- |
@@ -62,7 +62,7 @@ A vault is a key, its storage and its settings, in a folder `~/.sesh/VAULT`. ses
 | Key | Makes a new one, or takes `KEY` or `SESH_KEY`, the key of the same vault on another device. A vault that has a key keeps it |
 | Storage | With `-aws`, sets up an S3 bucket [as below](#aws). With `-store`, takes a [URL](#storage), and for an `s3://` URL saves the S3 settings of the `SESH_` variables with the vault. With neither, a new vault gets the folder `~/.sesh/VAULT/store`, which only this device can reach |
 
-It tries the storage before the vault uses it, and refuses any that doesn't work, and a [public bucket](#public-buckets). To try it, it lists, writes and reads an empty object there, `v1/check/<vault id>`.
+It tries the storage before the vault uses it, and refuses any that doesn't work, and a [public bucket](#public-buckets). To try it, it writes and reads an empty object there, `v1/check/<vault id>`; in a folder or bucket it also lists these.
 
 Several vaults can share a store, for example a folder that you and a colleague use, so with `-store` it only says that another vault is there; a sesh server doesn't tell. If that one is yours, from another computer, copy its folder here instead, or neither computer sees the other's sessions.
 
@@ -153,8 +153,10 @@ Before a save is encrypted, sesh replaces each secret it finds with a placeholde
 | Part of a save | Scanned |
 | --- | --- |
 | Transcript and subagent transcripts | Every JSON string, decoded: object keys, and values after their key. Base64 image and PDF data, which is compressed binary, is skipped. A line that isn't JSON, such as the end of a file still being written, is left out |
-| Large tool outputs and memory files | As text, whatever its encoding. Binary files, which contain a zero byte, are skipped |
+| Large tool outputs and memory files | As text, in UTF-8 or another encoding that extends ASCII, such as Latin-1. Binary files are skipped |
 | Working copy | Lines the patches add. Lines a patch keeps or removes are in the base commit, which a restore needs anyway, and changing them would stop the patch from applying. Binary files are skipped, but not text that `.gitattributes` calls binary |
+
+Text in UTF-16 or UTF-32, which some Windows programs write, isn't searched: a secret in such a file, or in what a command printed of it, is saved as it is.
 
 The manifest records how many placeholders each file got. `sesh save` and the hook say how many; `sesh restore` names the working-copy files that hold placeholders, since those files are restored with the placeholders instead of the secrets.
 
@@ -168,7 +170,7 @@ The first save of a session scans all of it, at roughly 1 MB a second. `~/.sesh/
 
 | URL | Store |
 | --- | --- |
-| `file:///path` | A folder, by its full path, with `%23` for a `#` and `%3F` for a `?`; on Windows, `file:///C:/path`. If this device saved there and it is now gone or empty, such as a disk that isn't mounted, sesh stops instead of starting again there |
+| `file:///path` | A folder, by its full path, with `%23` for a `#` and `%3F` for a `?`; on Windows, `file:///C:/path`. If this device saved there and it is now gone or empty, such as a disk that isn't mounted, sesh stops instead of starting again there, except in the vault's own folder |
 | `s3://bucket/prefix` | An S3-compatible bucket |
 | `https://host` | A sesh server. The vault key gives access, so it needs no other setting. sesh follows no redirects: give the address where the server itself answers |
 
@@ -197,7 +199,7 @@ manifest.json                   format version, source, session id, repo, branch
 transcript.jsonl                the native transcript, with secrets replaced and lines
                                 that aren't JSON left out
 worktree/patches/<path>.patch   one diff per changed path, against base, for up to 64 MB
-                                of changed files
+                                of changes
 memory/<path>                   the session's Claude Code project memory folder, if any
 session/<path>                  the session folder's tool-results/ and subagents/, up to 64 MB
 ```

@@ -101,6 +101,7 @@ func (s *Server) owns(sc, bearer string, claim bool) (bool, error) {
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store") // the next save replaces an object
 	switch {
 	case r.URL.Path == "/v1/list" && r.Method == http.MethodGet:
 		s.list(w, r)

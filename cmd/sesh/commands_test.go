@@ -159,6 +159,35 @@ func TestRestoreLocalAndCloud(t *testing.T) {
 	}
 }
 
+// A share token is found with what was copied around it. One with a mistake
+// isn't looked up in the catalog: the server asked for that, with the vault's
+// token, can be that of the one who shared the session.
+func TestResolveToken(t *testing.T) {
+	setupHome(t)
+	mustInit(t)
+	tok := token.Token{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	s := tok.String()
+	for _, arg := range []string{s, strings.ToUpper(s), s + ".", ` "` + s + `", `, "(“" + s + "”)\n"} {
+		if got, err := resolveToken(t.Context(), nil, arg); err != nil || got != tok {
+			t.Errorf("%q: %v", arg, err)
+		}
+	}
+	for _, arg := range []string{s[1:], s[:22] + ".", s + "00", s[:9] + "u" + s[10:]} {
+		if _, err := resolveToken(t.Context(), nil, arg); err == nil || !strings.Contains(err.Error(), "a share token with a mistake in it") {
+			t.Errorf("%q: %v", arg, err)
+		}
+	}
+	st, err := openStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"Benutzerverwaltungssystem", "TestResolveTokenOfSession2", "electroencephalographically", s + " please"} {
+		if _, err := resolveToken(t.Context(), st, arg); err == nil || !strings.Contains(err.Error(), "no saved session matches") {
+			t.Errorf("%q: %v", arg, err)
+		}
+	}
+}
+
 // A vault can't take the name of a folder sesh keeps other files in.
 func TestReservedVaultNames(t *testing.T) {
 	home := t.TempDir()

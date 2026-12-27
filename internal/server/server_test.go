@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
@@ -55,6 +56,10 @@ func TestServer(t *testing.T) {
 	got, err := anon.Get(ctx, archive)
 	if err != nil || !bytes.Equal(got, []byte("sealed archive v2")) {
 		t.Errorf("anonymous archive read: %q %v", got, err)
+	}
+	// A cache on the way would go on giving the one before the last save.
+	if resp, err := http.Get(ts.URL + "/v1/o/" + archive); err != nil || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("an answer that can be cached: %v", err)
 	}
 
 	// Catalogs are private to their owner, and their existence isn't revealed.

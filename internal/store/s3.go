@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -49,6 +50,7 @@ func NewS3(bucket, prefix string, c S3Config) (*S3, error) {
 		Region:       "auto",
 		Credentials:  credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken),
 		UsePathStyle: c.PathStyle,
+		HTTPClient:   awshttp.NewBuildableClient().WithTransportOptions(limitStandstill),
 	}
 	if c.Region != "" {
 		o.Region = c.Region

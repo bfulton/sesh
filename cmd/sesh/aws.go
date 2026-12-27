@@ -437,7 +437,7 @@ func setupAWS(ctx context.Context, cfg map[string]string, t awsTarget, region, v
 		if err != nil {
 			reuse = true // credentials that may not list keys can't tell
 		}
-		if !reuse {
+		if !reuse && cfg["aws_account_id"] != "" { // else it was made by hand, for another user
 			fmt.Printf("The vault's access key was deleted or turned off in IAM. It gets a new one, which your other devices\n"+
 				"and cloud environments need too: copy %s again, and run sesh env%s again.\n", vaultDir(), vaultArg())
 		}

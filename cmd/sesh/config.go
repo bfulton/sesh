@@ -300,14 +300,23 @@ func openStore(ctx context.Context) (store.Store, error) {
 		}
 	}
 	// Where this device has saved before, an empty folder is most likely one
-	// whose disk isn't mounted, which would hide what is saved there now.
-	if d, ok := st.(*store.Dir); ok {
+	// whose disk isn't mounted, which would hide what is saved there now. One
+	// in the vault's own folder was deleted, to start again.
+	if d, ok := st.(*store.Dir); ok && !inVault(d.Root) {
 		if _, err := os.Stat(filepath.Join(d.Root, "v1")); err != nil && loadState(statePath()).any() {
 			return nil, fmt.Errorf("the storage folder is gone, or empty: %w. If its disk isn't mounted, mount it; "+
 				"to start again there, run sesh init -store %s%s", err, storeURL(), vaultArg())
 		}
 	}
 	return st, nil
+}
+
+// inVault reports whether dir is in the vault's folder, and no link to
+// another place.
+func inVault(dir string) bool {
+	fi, err := os.Lstat(dir)
+	link := err == nil && fi.Mode()&os.ModeSymlink != 0
+	return !link && strings.HasPrefix(dir, vaultDir()+string(filepath.Separator))
 }
 
 // openStoreOf opens the store that settings describe.

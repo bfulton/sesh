@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -174,11 +173,12 @@ func syncOnce(ctx context.Context, quiet, check bool) (int, error) {
 	// Emptied storage, or a disk that was away, lacks what the notes say it
 	// has. It's listed after they are read, so that a save made in between
 	// doesn't look lost. If it can't be listed, the notes decide.
-	there, err := []string(nil), errors.New("not listed")
+	var there []string
+	var listErr error
 	if check {
-		there, err = st.List(ctx, v.CatalogPrefix())
+		there, listErr = st.List(ctx, v.CatalogPrefix())
 	}
-	listed := err == nil
+	listed := check && listErr == nil
 	saved := 0
 	var failures []string
 	for _, p := range paths {
@@ -204,6 +204,9 @@ func syncOnce(ctx context.Context, quiet, check bool) (int, error) {
 	}
 	if len(failures) > 0 {
 		return saved, fmt.Errorf("%d sessions failed:\n  %s", len(failures), strings.Join(failures, "\n  "))
+	}
+	if listErr != nil {
+		return saved, fmt.Errorf("can't tell whether the storage still has every session: %w", listErr)
 	}
 	return saved, nil
 }

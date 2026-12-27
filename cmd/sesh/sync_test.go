@@ -140,6 +140,14 @@ func TestSyncAfterStorageLostSessions(t *testing.T) {
 	}
 	mustSync(t, 1)
 	mustSync(t, 0)
+	catalog := filepath.Join(root, "v1", "c")
+	os.Rename(catalog, catalog+"-away")
+	os.WriteFile(catalog, nil, 0o600)
+	if n, err := syncOnce(t.Context(), true, true); n != 0 || err == nil || !strings.Contains(err.Error(), "whether the storage still has every session") {
+		t.Errorf("with a storage that can't be listed: %d saved, %v", n, err)
+	}
+	os.Remove(catalog)
+	os.Rename(catalog+"-away", catalog)
 
 	os.Rename(root, root+"-away")
 	for _, mountPoint := range []bool{false, true} {
@@ -157,6 +165,29 @@ func TestSyncAfterStorageLostSessions(t *testing.T) {
 	}
 	mustInit(t, "-store", store.FileURL(root)) // to start again there, as the message says
 	mustSync(t, 1)
+}
+
+// The storage in the vault's own folder can't be on a disk that is away,
+// unless it is a link. One that is gone was deleted, to start again.
+func TestSyncAfterDeletingDefaultStore(t *testing.T) {
+	home, write := syncHome(t)
+	write("aaaaaaaa-1", "First question")
+	t.Setenv("SESH_STORE", "")
+	mustInit(t)
+	mustSync(t, 1)
+	root, disk := filepath.Join(vaultDir(), "store"), filepath.Join(home, "disk")
+	os.RemoveAll(root)
+	mustSync(t, 1)
+
+	os.Rename(root, disk)
+	if err := os.Symlink(disk, root); err != nil {
+		t.Skip(err)
+	}
+	mustSync(t, 0)
+	os.RemoveAll(disk)
+	if _, _, err := runCmd(t, "sync"); err == nil || !strings.Contains(err.Error(), "If its disk isn't mounted, mount it") {
+		t.Errorf("sync to a disk that is away: %v", err)
+	}
 }
 
 // The vault's folder is copied to other computers. What one noted of its saves
