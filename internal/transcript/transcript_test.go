@@ -241,6 +241,14 @@ func TestReadMeta(t *testing.T) {
 	if m.Title != "Fix the login bug" {
 		t.Errorf("fallback title = %q", m.Title)
 	}
+	// A prompt with a picture, after a note that another was interrupted.
+	m = ReadMeta([]byte(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>a.go</ide_opened_file>"},{"type":"image"},{"type":"text","text":"What is this?"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}
+`))
+	if m.Title != "What is this?" || m.Messages != 2 {
+		t.Errorf("with a picture: %+v", m)
+	}
 }
 
 // Claude Code moves a session by moving its transcript and appending a

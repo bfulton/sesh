@@ -110,6 +110,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A session that sesh first saves after such a compaction keeps its summary,
   the only record of what came before, for `show`, `search`, `restore` and the
   MCP server, and gets its title from a prompt instead of the summary.
+- A session that starts with a picture gets its title from the prompt beside it
+  when it has no other, as in cloud sessions. It was `(untitled)`.
 - In a cloud session, `/sesh restore` of the session itself brings back its
   uncommitted work, and no longer loads its history a second time.
 - After a change of storage, `sesh sync` saves every session to the new one.

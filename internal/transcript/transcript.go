@@ -442,22 +442,25 @@ func ReadMeta(data []byte) Meta {
 			continue
 		}
 		var s string
-		if json.Unmarshal(msg.Content, &s) == nil {
-			if r.Type == "user" && first == "" && !strings.HasPrefix(strings.TrimSpace(s), "<") {
-				first = strings.TrimSpace(s)
-			}
-			m.Messages++
-			continue
-		}
 		var blocks []block
-		if json.Unmarshal(msg.Content, &blocks) != nil {
+		if json.Unmarshal(msg.Content, &s) == nil {
+			blocks = []block{{Type: "text", Text: s}}
+		} else if json.Unmarshal(msg.Content, &blocks) != nil { // as with a picture
 			continue
 		}
+		isMessage := false
 		for _, b := range blocks {
-			if b.Type == "text" {
-				m.Messages++
-				break
+			if b.Type != "text" {
+				continue
 			}
+			isMessage = true
+			s := strings.TrimSpace(b.Text)
+			if r.Type == "user" && first == "" && !strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "[Request interrupted") {
+				first = s
+			}
+		}
+		if isMessage {
+			m.Messages++
 		}
 	}
 	switch {
