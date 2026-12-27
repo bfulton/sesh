@@ -136,9 +136,10 @@ func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Arc
 }
 
 // newWork reports whether c has work that isn't in last, another device's
-// save: an edit, or a commit since. A pull or a checkout is neither, nor is an
-// edit that last has too: set-up can change the same file in every container.
-// If c is all that last has, the work goes on here, after a restore.
+// save: an edit, or a commit since. A pull or a checkout is neither, nor is a
+// change that last has too: set-up can make the same one in every container.
+// If c is all that last has, the work goes on here, after a restore. That may
+// have fetched last's base by its id, so that it is HEAD, but no branch has it.
 func newWork(c *worktree.Capture, last *archive.Archive) bool {
 	isNew := func(p string) bool {
 		if patch, ok := c.Patches[p]; ok {
@@ -146,11 +147,18 @@ func newWork(c *worktree.Capture, last *archive.Archive) bool {
 		}
 		return !slices.Contains(last.Manifest.Deleted, p)
 	}
+	allOfLast := func(base string, changed []string) bool {
+		return base == last.Manifest.Base && len(changed) == len(last.Patches)+len(last.Manifest.Deleted) && !slices.ContainsFunc(changed, isNew)
+	}
 	all := append(sortedKeys(c.Patches), c.Deleted...)
-	if c.Base == last.Manifest.Base && len(all) == len(last.Patches)+len(last.Manifest.Deleted) && !slices.ContainsFunc(all, isNew) {
+	if allOfLast(c.Base, all) || allOfLast(c.Head, c.Edited) {
 		return true
 	}
-	return slices.ContainsFunc(c.Edited, isNew) || worktree.CommittedHere(c.Root, last.Manifest.SavedAt)
+	rev := "HEAD"
+	if !slices.ContainsFunc(all, isNew) {
+		rev = c.Base // last has what isn't pushed
+	}
+	return slices.ContainsFunc(c.Edited, isNew) || worktree.CommittedHere(c.Root, rev, last.Manifest.SavedAt)
 }
 
 // sameChange reports whether two patches change a file in the same way. The

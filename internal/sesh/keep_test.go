@@ -298,6 +298,11 @@ func TestSaveKeepsWorktreeAfterSetup(t *testing.T) {
 			t.Errorf("after the same set-up: %+v", res)
 		}
 	}
+	run(t, dst, "git", "add", "-A")
+	run(t, dst, "git", "commit", "-q", "-m", "set-up")
+	if res, a := d.save(said("u1 one")); !res.Kept || a.Patches["app.txt"] == nil {
+		t.Errorf("after committing it: %+v", res)
+	}
 	setup(dst, "3\n")
 	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || strings.Join(sortedKeys(a.Patches), " ") != ".npmrc lock.txt" {
 		t.Errorf("after another change: %+v", res)
@@ -310,8 +315,18 @@ func TestSaveKeepsWorktreeAfterSetup(t *testing.T) {
 	os.WriteFile(filepath.Join(src, "lock.txt"), []byte("4\n"), 0o644)
 	newDevice(t, st, v, src).save(said("u1 one"))
 	os.WriteFile(filepath.Join(dst, "lock.txt"), []byte("4\n"), 0o644)
-	if res, a := newDevice(t, st, v, dst).save(said("u1 one")); !res.Kept || a.Manifest.Base != run(t, src, "git", "rev-parse", "HEAD") {
-		t.Errorf("on another commit: %+v", res)
+	d = newDevice(t, st, v, dst)
+	for _, do := range []string{"status", "commit -q -a -m set-up"} {
+		run(t, dst, append([]string{"git"}, strings.Fields(do)...)...)
+		if res, a := d.save(said("u1 one")); !res.Kept || a.Manifest.Base != run(t, src, "git", "rev-parse", "HEAD") {
+			t.Errorf("on another commit, after git %s: %+v", do, res)
+		}
+	}
+
+	// A commit that is pushed from here is, whatever it changes.
+	run(t, dst, "git", "push", "-q", "origin", "main:set-up")
+	if res, a := d.save(said("u1 one")); res.Kept || a.Manifest.Base != run(t, dst, "git", "rev-parse", "HEAD") {
+		t.Errorf("after pushing it: %+v", res)
 	}
 }
 
@@ -333,6 +348,36 @@ func TestSaveAfterRestore(t *testing.T) {
 	os.Remove(filepath.Join(dst, "new.txt"))
 	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || len(a.Patches) != 1 {
 		t.Errorf("after undoing some of it: %+v", res)
+	}
+
+	// Also if it is committed first.
+	dst = clone()
+	if back, err := Restore(context.Background(), RestoreOptions{Store: st, Token: res.Token, Dir: dst}); err != nil || back.Worktree != "" {
+		t.Fatal(err, back)
+	}
+	run(t, dst, "git", "commit", "-q", "-a", "-m", "work")
+	if res, a := newDevice(t, st, v, dst).save(said("u1 one", "u2 two")); res.Kept || len(a.Patches) != 1 {
+		t.Errorf("after committing it: %+v", res)
+	}
+
+	// Also where no branch has the commit that the work is based on, as far as
+	// the clone knows.
+	src, dst = clone(), clone()
+	earlier(t, func() { commit(t, src, "done.txt", "done\n") })
+	run(t, src, "git", "push", "-q", "origin", "main:work")
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v3\n"), 0o644)
+	os.Remove(filepath.Join(src, "done.txt"))
+	res, _ = newDevice(t, st, v, src).save(said("u1 one"))
+	if back, err := Restore(context.Background(), RestoreOptions{Store: st, Token: res.Token, Dir: dst}); err != nil || back.Worktree != "" {
+		t.Fatal(err, back)
+	}
+	d = newDevice(t, st, v, dst)
+	if res, _ := d.save(said("u1 one")); res.Kept {
+		t.Errorf("after a restore on an unknown commit: %+v", res)
+	}
+	run(t, dst, "git", "checkout", "-q", "app.txt")
+	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || len(a.Patches) != 0 {
+		t.Errorf("after undoing some of that: %+v %v", res, sortedKeys(a.Patches))
 	}
 }
 

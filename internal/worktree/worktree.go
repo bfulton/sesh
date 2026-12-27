@@ -26,6 +26,7 @@ type Capture struct {
 	Root    string            // repo top-level directory
 	Repo    string            // remote URL, if any
 	Branch  string            // current branch, or "HEAD" when detached
+	Head    string            // full commit id of HEAD
 	Base    string            // full commit id the patches apply to
 	Pushed  bool              // whether Base is reachable from a remote-tracking ref
 	Patches map[string][]byte // path -> binary patch against Base
@@ -45,12 +46,13 @@ func Take(dir string) (*Capture, error) {
 	if c.Branch, err = git(root, nil, "rev-parse", "--abbrev-ref", "HEAD"); err != nil {
 		return nil, fmt.Errorf("repository has no commits: %w", err)
 	}
+	if c.Head, err = git(root, nil, "rev-parse", "HEAD"); err != nil {
+		return nil, err
+	}
 	if u, err := git(root, nil, "remote", "get-url", remoteName(root)); err == nil {
 		c.Repo = withoutCredentials(u)
 	}
-	if c.Base, c.Pushed, err = base(root); err != nil {
-		return nil, err
-	}
+	c.Base, c.Pushed = base(root, c.Head)
 
 	tmp, err := os.MkdirTemp("", "sesh-index-")
 	if err != nil {
@@ -296,16 +298,36 @@ func (s stage) measure(base string, size map[string]int64) {
 }
 
 // tooLarge returns which of the changed files, by their sizes, to leave out
-// so that the others come to maxChanged at most: the largest. If those are
-// many, a new folder with some of them in many of its subfolders goes as one,
-// such as node_modules, so that what someone wrote beside it stays. Those in
-// folders, which aren't new, go as one only if there are too many names
-// otherwise. The names of folders end in a slash.
+// so that the others come to maxChanged at most: the largest. A new folder of
+// installed packages counts as one file, so that what someone wrote beside it
+// stays. If many have to go, so does a new folder with some of them in many of
+// its subfolders. Those in folders, which aren't new, go as one only if there
+// are too many names otherwise. The names of folders end in a slash.
 func tooLarge(size map[string]int64, folders []string) ([]string, error) {
 	old := map[string]bool{}
 	for _, d := range folders {
 		old[d] = true
 	}
+	// asOne has all that is in such a folder count as one file.
+	asOne := func(is func(folder string) bool) {
+		for _, p := range slices.Collect(maps.Keys(size)) {
+			top := ""
+			for d := path.Dir(p); d != "."; d = path.Dir(d) {
+				if is(d) {
+					top = d + "/"
+				}
+			}
+			if top != "" {
+				size[top] += size[p]
+				delete(size, p)
+			}
+		}
+	}
+	asOne(func(d string) bool {
+		name := path.Base(d)
+		return !old[d] && (name == "node_modules" || name == "site-packages")
+	})
+
 	total := sum(size)
 	for {
 		names, n, long := largest(size), 0, 0
@@ -325,19 +347,20 @@ func tooLarge(size map[string]int64, folders []string) ([]string, error) {
 				}
 			}
 		}
-		count, most := subfolders, highest(subfolders)
-		if n <= 100 || most < 10 {
+		count, least := subfolders, highest(subfolders)
+		if n <= 100 || least < 10 {
 			if long <= maxNames {
 				return names[:n], nil
 			}
-			if count, most = parts, highest(parts); most < 2 {
+			// All with more than half of the most, since one at a time takes long.
+			if count, least = parts, highest(parts)/2+1; least < 2 {
 				return nil, fmt.Errorf("its changes come to %d MB, too many for the %d MB a save holds; list what isn't needed in .gitignore", total>>20, maxChanged>>20)
 			}
 		}
-		// Those with the most go as one, other than what has another inside.
+		// These go as one, other than what has another inside.
 		one := map[string]bool{}
 		for d, n := range count {
-			if n == most {
+			if n >= least {
 				one[d] = true
 			}
 		}
@@ -346,15 +369,7 @@ func tooLarge(size map[string]int64, folders []string) ([]string, error) {
 				delete(one, d)
 			}
 		}
-		for _, p := range names {
-			for d := path.Dir(p); d != "."; d = path.Dir(d) {
-				if one[d] {
-					size[d+"/"] += size[p]
-					delete(size, p)
-					break
-				}
-			}
-		}
+		asOne(func(d string) bool { return one[d] })
 	}
 }
 
@@ -440,7 +455,9 @@ func Restore(dir, baseCommit, branch string, patches map[string][]byte, deleted 
 	if status, err := git(root, nil, "status", "--porcelain"); err != nil {
 		return err
 	} else if status != "" {
-		return errors.New("working copy has uncommitted changes; commit or stash them before restoring")
+		// Not commit them: a cloud session's next save in a new container would
+		// take that for its work, in place of what is to be restored.
+		return errors.New("working copy has uncommitted changes; stash them first, with git stash -u")
 	}
 	if _, err := git(root, nil, "cat-file", "-e", baseCommit+"^{commit}"); err != nil {
 		if _, ferr := git(root, nil, "fetch", "--quiet", remoteName(root), baseCommit); ferr != nil {
@@ -502,21 +519,17 @@ func apply(root string, patches map[string][]byte, deleted []string) error {
 	return err
 }
 
-// base picks the commit patches are taken against: the newest one on the
-// current branch that a branch of the remote has too, as far as this clone
-// knows, so that a fresh clone can fetch it. After a merge there can be one on
-// each side; the one that fewer files changed from is taken. What was committed
-// since travels as file content. If the remote has none, it is HEAD.
-func base(root string) (commit string, pushed bool, err error) {
-	head, err := git(root, nil, "rev-parse", "HEAD")
-	if err != nil {
-		return "", false, err
-	}
+// base picks the commit patches are taken against: the newest one that head
+// has and a branch of the remote too, as far as this clone knows, so that a
+// fresh clone can fetch it. After a merge there can be one on each side; the
+// one that fewer files changed from is taken. What was committed since travels
+// as file content. If the remote has none, it is head.
+func base(root, head string) (commit string, pushed bool) {
 	// The commits that no branch of the remote has, then those they are made
 	// on, newest first, each after a -.
-	out, err := git(root, nil, "rev-list", "--boundary", "--date-order", "HEAD", "--not", "--remotes="+remoteName(root))
+	out, err := git(root, nil, "rev-list", "--boundary", "--date-order", head, "--not", "--remotes="+remoteName(root))
 	if err != nil {
-		return head, false, nil
+		return head, false
 	}
 	var shared []string
 	for line := range strings.Lines(out) {
@@ -525,10 +538,10 @@ func base(root string) (commit string, pushed bool, err error) {
 		}
 	}
 	if len(shared) == 0 {
-		return head, out == "", nil
+		return head, out == ""
 	}
 	if len(shared) == 1 {
-		return shared[0], true, nil
+		return shared[0], true
 	}
 	fewest := math.MaxInt
 	for _, id := range shared[:min(len(shared), 20)] {
@@ -537,21 +550,21 @@ func base(root string) (commit string, pushed bool, err error) {
 			commit, fewest = id, n
 		}
 	}
-	return cmp.Or(commit, shared[0]), true, nil
+	return cmp.Or(commit, shared[0]), true
 }
 
-// CommittedHere reports whether HEAD has a commit that was made in the clone
+// CommittedHere reports whether rev has a commit that was made in the clone
 // at root since then, not fetched. Git logs what moves a clone's HEAD, and a
 // commit made here has the time of its entry. A merge that git made by itself,
 // such as in a pull, has nothing new.
-func CommittedHere(root string, since time.Time) bool {
+func CommittedHere(root, rev string, since time.Time) bool {
 	log, _ := git(root, nil, "log", "--walk-reflogs", "--date=unix", "--since="+since.UTC().Format(time.RFC3339), "--format=%H HEAD@{%ct} %gd %gs", "HEAD")
 	return slices.ContainsFunc(strings.Split(log, "\n"), func(entry string) bool {
 		f := strings.SplitN(entry, " ", 4)
 		if len(f) < 4 || f[1] != f[2] || strings.Contains(f[3], ": Merge made by ") {
 			return false
 		}
-		_, err := git(root, nil, "merge-base", "--is-ancestor", f[0], "HEAD")
+		_, err := git(root, nil, "merge-base", "--is-ancestor", f[0], rev)
 		return err == nil
 	})
 }

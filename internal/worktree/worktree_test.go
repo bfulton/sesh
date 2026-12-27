@@ -350,24 +350,24 @@ func TestCommittedHere(t *testing.T) {
 		"pull -q --no-rebase --no-edit", "reset -q --hard pr-7", "merge -q --no-edit origin/main", "stash",
 	} {
 		run(t, clone, append([]string{"git"}, strings.Fields(do)...)...)
-		if CommittedHere(clone, before) {
+		if CommittedHere(clone, "HEAD", before) {
 			t.Errorf("after git %s, a commit counts as made here", do)
 		}
 	}
 	run(t, clone, "git", "reset", "-q", "--hard", "pr-7")
 	commit(t, clone, "ours.txt")
-	if !CommittedHere(clone, before) || CommittedHere(clone, time.Now().Add(time.Hour)) {
+	if !CommittedHere(clone, "HEAD", before) || CommittedHere(clone, "HEAD", time.Now().Add(time.Hour)) {
 		t.Error("the clone's own commit doesn't count, or does after its time")
 	}
 	since := time.Now()
 	for _, do := range []string{"commit -q --amend -m again", "pull -q --rebase origin main", "merge -q --no-edit pr-7"} {
 		run(t, clone, append([]string{"git"}, strings.Fields(do)...)...)
-		if !CommittedHere(clone, since) {
+		if !CommittedHere(clone, "HEAD", since) {
 			t.Errorf("after git %s, the clone's own commit doesn't count", do)
 		}
 	}
 	run(t, clone, "git", "checkout", "-q", "--detach", "origin/main")
-	if CommittedHere(clone, before) {
+	if CommittedHere(clone, "HEAD", before) {
 		t.Error("a commit that HEAD doesn't have counts")
 	}
 }
@@ -770,11 +770,15 @@ func TestTooLarge(t *testing.T) {
 		{"what just fits", []files{{"a": 64 * MB}}, "", ""},
 		{"one large file in a new folder", []files{source, {"web/data/cache.db": 70 * MB}}, "", "web/data/cache.db"},
 		{"the largest of a few, by name if they are as large", []files{{"a": 30 * MB, "b/c": 30 * MB, "b/d": 30 * MB, "e": 31 * MB}}, "", "a e"},
-		{"many modules in a new app", []files{source, many(12000, 8*kB, in("web/node_modules", 400))}, "", "web/node_modules/"},
-		{"large files in many modules", []files{source, many(300, 400*kB, in("web/node_modules", 300))}, "", "web/node_modules/"},
-		{"many modules in an app that isn't new", []files{source, many(12000, 8*kB, in("web/node_modules", 400))}, "web web/src web/public", "web/node_modules/"},
-		{"those of two new apps", []files{source, many(3000, 31*kB, in("web/node_modules", 300)), many(3000, 31*kB, in("api/node_modules", 300)), {"api/main.go": 100 * kB}}, "",
-			"api/node_modules/ web/node_modules/"},
+		{"a few large files in modules", []files{source, many(60, 2*MB, in("web/node_modules", 30))}, "web web/src web/public", "web/node_modules/"},
+		{"modules at the top, with others inside", []files{source, many(60, 2*MB, in("node_modules/a/node_modules", 30))}, "", "node_modules/"},
+		{"modules and a file as large", []files{source, many(40, MB, in("web/node_modules", 30)), {"web/data.db": 63 * MB}}, "", "web/data.db"},
+		{"a Python environment", []files{source, many(60, 2*MB, in("api/env/lib/python3.12/site-packages", 3))}, "api", "api/env/lib/python3.12/site-packages/"},
+		{"many modules in a new app", []files{source, many(12000, 8*kB, in("web/vendor", 400))}, "", "web/vendor/"},
+		{"large files in many modules", []files{source, many(300, 400*kB, in("web/vendor", 300))}, "", "web/vendor/"},
+		{"many modules in an app that isn't new", []files{source, many(12000, 8*kB, in("web/vendor", 400))}, "web web/src web/public", "web/vendor/"},
+		{"those of two new apps", []files{source, many(3000, 31*kB, in("web/vendor", 300)), many(3000, 31*kB, in("api/vendor", 300)), {"api/main.go": 100 * kB}}, "",
+			"api/vendor/ web/vendor/"},
 		{"a picture in each of many new apps", []files{many(30, 5*MB, in("apps", 30)), many(300, 5*kB, func(i int) string { return fmt.Sprintf("apps/m%d/src/%d.go", i%30, i) })}, "",
 			"apps/m0/0.js apps/m1/1.js apps/m10/10.js apps/m11/11.js apps/m12/12.js apps/m13/13.js apps/m14/14.js apps/m15/15.js apps/m16/16.js apps/m17/17.js apps/m18/18.js apps/m19/19.js apps/m2/2.js apps/m20/20.js apps/m21/21.js apps/m22/22.js apps/m23/23.js apps/m24/24.js"},
 		{"very many files in an old folder", []files{source, many(5000, 30*kB, in("data/out", 1)), {"data/notes.txt": 5 * kB}}, "data data/out data/out/m0", "data/out/m0/"},
@@ -817,6 +821,10 @@ func TestTooLarge(t *testing.T) {
 	nested := many(127, 513*kB, in("old/a/small", 1)) // all that fits
 	maps.Copy(nested, many(499, MB, func(i int) string { return fmt.Sprintf("old/a/%d", i) }))
 	maps.Copy(nested, many(500, MB, func(i int) string { return fmt.Sprintf("old/a/b/%d", i) }))
+	pictures := files{"data/labels.csv": 4 * kB}
+	for i := range 100 {
+		maps.Copy(pictures, many(300+4*i, 60*kB, func(j int) string { return fmt.Sprintf("data/m%d/%d.jpg", i, j) }))
+	}
 	for _, c := range []struct {
 		what    string
 		size    files
@@ -825,6 +833,8 @@ func TestTooLarge(t *testing.T) {
 		has     string
 	}{
 		{"photos in many old folders", photos, old, 182, "img/0/0.jpg"},
+		{"modules that aren't new", many(60, 2*MB, in("node_modules", 2)), []string{"node_modules"}, 28, "node_modules/m0/0.js"},
+		{"very many in new folders beside a small file", pictures, []string{"data"}, 98, "data/m98/"},
 		{"photos in a few new folders", many(300, 400*kB, in("web/public", 3)), nil, 137, "web/public/m0/0.js"},
 		{"as many in a folder as inside another", nested, []string{"old", "old/a", "old/a/b", "old/a/small"}, 500, "old/a/b/"},
 	} {
