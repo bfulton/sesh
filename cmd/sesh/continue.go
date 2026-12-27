@@ -210,7 +210,8 @@ func cmdSave(args []string) error {
 // saveSession saves a session, writing a summary to ew and its share token
 // to w. A scanBudget above zero limits the time spent scanning for secrets.
 func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Duration) error {
-	st, err := openStore()
+	ctx := context.Background()
+	st, err := openStore(ctx)
 	if err != nil {
 		return err
 	}
@@ -218,7 +219,7 @@ func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Durati
 	if err != nil {
 		return err
 	}
-	res, err := sesh.Save(context.Background(), sesh.SaveOptions{
+	res, err := sesh.Save(ctx, sesh.SaveOptions{
 		Store: st, SessionID: sid, TranscriptPath: tpath, Dir: dir,
 		Vault: v, TokenDir: tokenDir(), Host: hostLabel(),
 		KeepSecrets: keepSecrets(), ScanCache: scanCache(sid), ScanBudget: scanBudget,
@@ -313,11 +314,11 @@ func restoreSession(w, ew io.Writer, target, dir string, size int, out string) e
 // history within size bytes. It reports whether sesh's search tools can read
 // the whole session.
 func restoreRun(target, dir string, size int) (*sesh.RestoreResult, bool, error) {
-	st, err := openStore()
+	ctx := context.Background()
+	st, err := openStore(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-	ctx := context.Background()
 	tok, err := resolveToken(ctx, st, target)
 	if err != nil {
 		return nil, false, err

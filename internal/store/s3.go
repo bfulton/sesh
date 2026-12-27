@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
@@ -93,7 +94,7 @@ func (s *S3) Get(ctx context.Context, name string) ([]byte, error) {
 		ExpectedBucketOwner: s.owner(),
 	})
 	var nsk *types.NoSuchKey
-	if errors.As(err, &nsk) {
+	if errors.As(err, &nsk) || s.deniedMissing(ctx, name, err) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -101,6 +102,19 @@ func (s *S3) Get(ctx context.Context, name string) ([]byte, error) {
 	}
 	defer out.Body.Close()
 	return io.ReadAll(out.Body)
+}
+
+// deniedMissing reports whether err, from getting name, is S3 denying access
+// to an object that isn't there. S3 says NoSuchKey only to credentials that
+// can list the whole bucket; those sesh init -aws makes can list the vault's
+// keys alone, and get AccessDenied instead.
+func (s *S3) deniedMissing(ctx context.Context, name string, err error) bool {
+	var ae smithy.APIError
+	if !errors.As(err, &ae) || ae.ErrorCode() != "AccessDenied" {
+		return false
+	}
+	names, err := s.List(ctx, name)
+	return err == nil && !slices.Contains(names, name)
 }
 
 func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {

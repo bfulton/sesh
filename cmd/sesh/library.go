@@ -25,7 +25,7 @@ func openLibrary(ctx context.Context, pull bool) (*library.Library, error) {
 	if !pull {
 		return library.Open(ctx, nil, v, cacheDir(), false)
 	}
-	s, err := openStore()
+	s, err := openStore(ctx)
 	if err != nil {
 		return nil, err
 	}

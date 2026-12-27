@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -75,6 +78,47 @@ func TestS3(t *testing.T) {
 	Exercise(t, &S3{Client: client, Bucket: "sesh-test", Prefix: "team"})
 	if _, err := backend.HeadObject("sesh-test", "team/"+name); err != nil {
 		t.Errorf("object not at expected key: %v", err)
+	}
+}
+
+// S3 denies access to a missing object, instead of saying it is missing, to
+// credentials that can't list the whole bucket, such as those of sesh init
+// -aws. Get still tells a missing object from one it can't read.
+func TestS3MissingObjectDenied(t *testing.T) {
+	backend := s3mem.New()
+	fake := gofakes3.New(backend).Server()
+	const secret = "v1/s/ffffffffffffffffffffffffffffffff"
+	var denyList bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		list := r.URL.Query().Has("list-type")
+		_, missing := backend.HeadObject("sesh-test", strings.TrimPrefix(r.URL.Path, "/sesh-test/"))
+		if list && denyList || r.Method == http.MethodGet && !list && (missing != nil || strings.HasSuffix(r.URL.Path, secret)) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>")
+			return
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	if err := backend.CreateBucket("sesh-test"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewS3("sesh-test", "team", S3Config{AccessKeyID: "id", SecretAccessKey: "secret", Endpoint: srv.URL, PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Exercise(t, s)
+
+	ctx := context.Background()
+	if err := s.Put(ctx, secret, []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Get(ctx, secret); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("Get of an object it can't read: err = %v, want access denied", err)
+	}
+	denyList = true
+	if _, err := s.Get(ctx, "v1/s/00000000000000000000000000000000"); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("Get with credentials that can't list: err = %v, want access denied", err)
 	}
 }
 

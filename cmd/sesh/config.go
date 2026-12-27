@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -68,9 +69,16 @@ func vaultName() string {
 // s3 store's path and part of its IAM user's name.
 var validVault = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+// reservedNames can't name a vault: they are folders of ~/.sesh that sesh
+// serve, the plugin's hook and its launcher use.
+var reservedNames = []string{"pending", "plugin", "server"}
+
 func checkVaultName(name string) error {
 	if !validVault.MatchString(name) {
 		return fmt.Errorf("vault name %q: use up to 32 lowercase letters, digits, - and _, starting with a letter or digit", name)
+	}
+	if slices.Contains(reservedNames, name) {
+		return fmt.Errorf("vault name %q: sesh keeps other files in a folder of that name; choose another", name)
 	}
 	return nil
 }
@@ -202,7 +210,7 @@ func privateCheckPath() string { return filepath.Join(vaultDir(), "bucket-checke
 // checkPrivate is s.CheckPrivate, unless the same bucket and owner passed
 // within privateFor. Only a pass is remembered, so a refusal holds until
 // the bucket is fixed.
-func checkPrivate(s *store.S3, storeURL string) error {
+func checkPrivate(ctx context.Context, s *store.S3, storeURL string) error {
 	var last privateCheck
 	if b, err := os.ReadFile(privateCheckPath()); err == nil && json.Unmarshal(b, &last) == nil &&
 		last.Store == storeURL && last.Owner == s.Owner {
@@ -210,7 +218,7 @@ func checkPrivate(s *store.S3, storeURL string) error {
 			return nil
 		}
 	}
-	if err := s.CheckPrivate(context.Background()); err != nil {
+	if err := s.CheckPrivate(ctx); err != nil {
 		os.Remove(privateCheckPath())
 		return err
 	}
@@ -226,7 +234,7 @@ var checkAllBuckets bool
 
 // openStore opens the configured store. For a sesh server it authenticates
 // with the token derived from the vault key, if there is one.
-func openStore() (store.Store, error) {
+func openStore(ctx context.Context) (store.Store, error) {
 	u := storeURL()
 	if u == "" {
 		return nil, errors.New("no storage configured: run sesh init, or set SESH_STORE")
@@ -238,7 +246,7 @@ func openStore() (store.Store, error) {
 	// An AWS bucket must not be public, which may have changed since init.
 	// Other S3-compatible stores have no Block Public Access to ask about.
 	if s, ok := st.(*store.S3); ok && (setting("aws_endpoint_url_s3") == "" || checkAllBuckets) {
-		if err := checkPrivate(s, u); err != nil {
+		if err := checkPrivate(ctx, s, u); err != nil {
 			return nil, err
 		}
 	}

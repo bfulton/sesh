@@ -114,7 +114,7 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	st, err := openStore()
+	st, err := openStore(ctx)
 	if err != nil {
 		return 0, err
 	}

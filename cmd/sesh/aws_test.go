@@ -213,7 +213,7 @@ func TestInitAWS(t *testing.T) {
 
 	// The vault's store keeps its objects under the vault's prefix.
 	awsCheckEndpointForStore(t)
-	st, err := openStore()
+	st, err := openStore(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +233,7 @@ func TestInitAWS(t *testing.T) {
 	now = func() time.Time { return clock }
 	f.checks.Store(0)
 	for range 3 {
-		if _, err := openStore(); err != nil {
+		if _, err := openStore(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		clock = clock.Add(10 * time.Minute)
@@ -245,27 +245,27 @@ func TestInitAWS(t *testing.T) {
 	// A bucket made public since is refused once the hour is up, as is one
 	// that changed hands.
 	f.private["my-bucket"] = false
-	if _, err := openStore(); err != nil {
+	if _, err := openStore(context.Background()); err != nil {
 		t.Errorf("openStore within the hour: %v", err)
 	}
 	clock = clock.Add(time.Hour)
-	if _, err := openStore(); err == nil || !strings.Contains(err.Error(), "IgnorePublicAcls, RestrictPublicBuckets off") {
+	if _, err := openStore(context.Background()); err == nil || !strings.Contains(err.Error(), "IgnorePublicAcls, RestrictPublicBuckets off") {
 		t.Errorf("openStore of a public bucket: %v", err)
 	}
 	// A refusal isn't remembered: fixed, the bucket passes at once.
 	f.private["my-bucket"] = true
-	if _, err := openStore(); err != nil {
+	if _, err := openStore(context.Background()); err != nil {
 		t.Errorf("openStore of the fixed bucket: %v", err)
 	}
 	f.public["my-bucket"] = true
 	clock = clock.Add(time.Hour)
-	if _, err := openStore(); err == nil || !strings.Contains(err.Error(), "no Block Public Access settings") {
+	if _, err := openStore(context.Background()); err == nil || !strings.Contains(err.Error(), "no Block Public Access settings") {
 		t.Errorf("openStore of a bucket without Block Public Access: %v", err)
 	}
 	f.private["my-bucket"], f.public["my-bucket"] = true, false
 	f.owners["my-bucket"] = "444455556666"
 	clock = clock.Add(time.Hour)
-	if _, err := openStore(); err == nil || !strings.Contains(err.Error(), "must belong to AWS account "+f.account) {
+	if _, err := openStore(context.Background()); err == nil || !strings.Contains(err.Error(), "must belong to AWS account "+f.account) {
 		t.Errorf("openStore of another account's bucket: %v", err)
 	}
 	if err := st.Put(context.Background(), obj, []byte("y")); err == nil {
@@ -363,6 +363,36 @@ func TestInitAWSRefusals(t *testing.T) {
 	}
 	if readConfig()["aws_access_key_id"] == "" || f2.keys["sesh-slow-bucket-default"] != 1 {
 		t.Error("credentials lost after a failed check")
+	}
+}
+
+// Opening a store ends with its context: the hook holds a lock meanwhile,
+// and an S3 that never answers the public access check would keep it.
+func TestOpenStoreEndsWithItsContext(t *testing.T) {
+	setupFakeAWS(t, 0)
+	ended := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-ended }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(ended) })
+	t.Setenv("SESH_STORE", "s3://my-bucket/default")
+	t.Setenv("SESH_AWS_ACCESS_KEY_ID", "id")
+	t.Setenv("SESH_AWS_SECRET_ACCESS_KEY", "secret")
+	t.Setenv("SESH_AWS_ENDPOINT_URL_S3", srv.URL)
+	t.Setenv("SESH_S3_PATH_STYLE", "1")
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := openStore(ctx)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("openStore: %v, want its deadline", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("openStore ran on past its context")
 	}
 }
 

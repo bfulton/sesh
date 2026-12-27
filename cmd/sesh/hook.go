@@ -228,12 +228,13 @@ func hookKeep(ev hookInput) string {
 	if v == nil || storeURL() == "" {
 		return "not configured (no vault key or store); nothing saved"
 	}
-	st, err := openStore()
+	// The next hook waits for this one's lock, so nothing here may run on.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	st, err := openStore(ctx)
 	if err != nil {
 		return "error: " + err.Error()
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
 	res, err := sesh.Save(ctx, sesh.SaveOptions{
 		Store: st, SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
 		Vault: v, Host: hostLabel(),

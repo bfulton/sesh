@@ -153,6 +153,26 @@ func TestRestoreLocalAndCloud(t *testing.T) {
 	}
 }
 
+// A vault can't take the name of a folder sesh keeps other files in.
+func TestReservedVaultNames(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SESH_HOME", home)
+	t.Setenv("SESH_KEY", "")
+	claudeEnv(t, false, false)
+	p, _ := pendingPath("some-session")
+	for _, dir := range []string{filepath.Base(filepath.Dir(p)), "plugin", "server"} {
+		if _, _, err := runCmd(t, "init", dir); err == nil || !strings.Contains(err.Error(), "choose another") {
+			t.Errorf("init %s: %v, want a refusal", dir, err)
+		}
+	}
+	if left, _ := os.ReadDir(home); len(left) != 0 {
+		t.Errorf("a refused init left %v", left)
+	}
+	if _, _, err := runCmd(t, "init", "servers"); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestStatus(t *testing.T) {
 	t.Setenv("SESH_HOME", t.TempDir())
 	t.Setenv("SESH_KEY", "")
