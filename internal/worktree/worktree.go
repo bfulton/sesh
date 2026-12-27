@@ -133,11 +133,16 @@ type stage struct{ root, dir string }
 
 func newStage(root, dir string) (stage, error) {
 	s := stage{root, dir}
-	out, err := git(root, nil, "rev-parse", "--path-format=absolute", "--git-path", "index", "--git-path", "objects")
+	out, err := git(root, nil, "rev-parse", "--git-path", "index", "--git-path", "objects")
 	if err != nil {
 		return s, err
 	}
 	index, objects, _ := strings.Cut(out, "\n")
+	for _, p := range []*string{&index, &objects} {
+		if !filepath.IsAbs(*p) { // git before 2.31 can't be told to
+			*p = filepath.Join(root, *p)
+		}
+	}
 	info := filepath.Join(dir, "objects", "info")
 	if err := os.MkdirAll(info, 0o700); err != nil {
 		return s, err

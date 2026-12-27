@@ -14,7 +14,7 @@ In Claude Code on your computer:
 /plugin install sesh --marketplace bfulton/sesh
 ```
 
-The plugin saves each session as you work, adds the `/sesh` command, and lets Claude search your sessions. It runs on macOS, Linux and WSL. On first use it downloads the `sesh` binary for your system from the release it pins, and checks it against the release's checksums; if that fails, it builds sesh with Go 1.26.12 or later. To make it use a binary you installed or built yourself, set `SESH_BIN` to its path: it doesn't look on your `PATH`, since other tools share the name.
+The plugin saves each session as you work, adds the `/sesh` command, and lets Claude search your sessions. It runs on macOS, Linux and WSL, with git 2.25 or later. On first use it downloads the `sesh` binary for your system from the release it pins, and checks it against the release's checksums; if that fails, it builds sesh with Go 1.26.12 or later. To make it use a binary you installed or built yourself, set `SESH_BIN` to its path: it doesn't look on your `PATH`, since other tools share the name.
 
 Setting up needs the `sesh` command in your terminal, which the plugin doesn't install. Build it with Go:
 

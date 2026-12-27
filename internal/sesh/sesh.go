@@ -440,13 +440,20 @@ func realDir(dir string) string {
 // repository, beside the transcripts of the sessions at its top, for those in
 // its subfolders and linked worktrees too.
 func memoryDir(project, folder string) string {
-	cmd := exec.Command("git", "rev-parse", "--show-cdup", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	cmd := exec.Command("git", "rev-parse", "--show-cdup", "--git-dir", "--git-common-dir")
 	cmd.Dir = folder
 	out, err := cmd.Output()
 	if f := strings.Split(string(out), "\n"); folder != "" && err == nil && len(f) > 2 {
-		top := filepath.Join(folder, f[0])
-		if f[1] != f[2] { // a linked worktree
-			top = strings.TrimSuffix(f[2], "/.git") // one of a bare repository is named by that
+		for i, p := range f[:3] {
+			if !filepath.IsAbs(p) {
+				f[i] = filepath.Join(folder, p)
+			}
+		}
+		top, common := f[0], realDir(f[2])
+		if realDir(f[1]) != common { // a linked worktree
+			if top = common; filepath.Base(top) == ".git" { // one of a bare repository is named by that
+				top = filepath.Dir(top)
+			}
 		}
 		project = filepath.Join(filepath.Dir(project), filepath.Base(transcript.ProjectDir("", top)))
 	}
