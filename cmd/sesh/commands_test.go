@@ -196,6 +196,28 @@ func TestStatus(t *testing.T) {
 	}
 }
 
+// A list that is missing a session says so.
+func TestListWithoutAnArchive(t *testing.T) {
+	home := setupHome(t)
+	mustInit(t)
+	for _, id := range []string{"aaaaaaaa-1", "bbbbbbbb-2"} {
+		tp := filepath.Join(home, id+".jsonl")
+		write(t, tp, `{"type":"user","message":{"role":"user","content":"Hello."}}`+"\n")
+		if _, _, err := runCmd(t, "save", "-transcript", tp, "-dir", t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	archives, _ := filepath.Glob(filepath.Join(home, "default", "store", "v1", "s", "*"))
+	if len(archives) != 2 {
+		t.Fatalf("archives: %v", archives)
+	}
+	os.Remove(archives[0])
+	out, errOut, err := runCmd(t, "list")
+	if err != nil || strings.Count(out, "\n") != 1 || !strings.Contains(errOut, "1 sessions can't be read from the storage") {
+		t.Errorf("list: %v\n%s\n%s", err, out, errOut)
+	}
+}
+
 func TestVersion(t *testing.T) {
 	if out, _, err := runCmd(t, "version"); err != nil || out != "dev\n" {
 		t.Errorf("version of a local build: %q, %v; want dev", out, err)

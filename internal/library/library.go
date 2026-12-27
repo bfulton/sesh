@@ -44,7 +44,7 @@ type Library struct {
 	Entries  []vault.Entry // most recently active first
 	sessions map[string]*cached
 	index    *Index
-	Skipped  int // catalog entries that couldn't be read
+	Skipped  int // sessions in the catalog that couldn't be read
 }
 
 // Open loads the library from cacheDir. With pull, it first brings the
@@ -128,6 +128,10 @@ func (l *Library) pull(ctx context.Context, st store.Store, dir string, entries 
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			if errors.Is(err, store.ErrNotFound) {
+				l.Skipped++ // someone deleted it; the others are still there
+				return
+			}
 			if err != nil {
 				if firstErr == nil {
 					firstErr = fmt.Errorf("session %s: %w", e.ID(), err)

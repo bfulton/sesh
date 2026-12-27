@@ -38,10 +38,10 @@ type mcpServer struct {
 	pullErr error
 }
 
-// library returns the library, pulling from the store at most once a minute.
-// If the store can't be reached it falls back to this device's copy. Between
-// pulls it rereads the cache when its version changed: a session was added
-// to it, as a restore does.
+// library returns the library, pulling from the store at most once a minute,
+// whether or not that works. If the store can't be reached it falls back to
+// this device's copy. Between pulls it rereads the cache when its version
+// changed: a session was added to it, as a restore does.
 func (s *mcpServer) library(ctx context.Context) (*library.Library, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -53,20 +53,15 @@ func (s *mcpServer) library(ctx context.Context) (*library.Library, error) {
 		}
 		return s.lib, nil
 	}
-	now := time.Now()
 	lib, err := openLibrary(ctx, true)
+	s.pullErr = err
 	if err != nil {
-		s.pullErr = err
-		if s.lib != nil {
-			return s.lib, nil
-		}
 		if lib, err = openLibrary(ctx, false); err != nil {
 			return nil, err
 		}
-	} else {
-		s.pullErr = nil
 	}
-	s.lib, s.pulled = lib, now
+	// Counted from the pull's end: one that fails can take over a minute.
+	s.lib, s.pulled = lib, time.Now()
 	return lib, nil
 }
 
@@ -221,7 +216,7 @@ var mcpTools = []map[string]any{
 	},
 	{
 		"name":        "list_sessions",
-		"description": "List the user's most recently saved agent sessions with their titles.",
+		"description": "List the user's most recently active agent sessions with their titles.",
 		"inputSchema": map[string]any{
 			"type": "object",
 			"properties": map[string]any{

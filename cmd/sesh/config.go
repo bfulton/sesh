@@ -92,6 +92,14 @@ func checkVaultName(name string) error {
 	return nil
 }
 
+// checkVault checks the name of the vault that commands use.
+func checkVault() error {
+	if err := checkVaultName(vaultName()); err != nil {
+		return fmt.Errorf("SESH_VAULT: %w", err)
+	}
+	return nil
+}
+
 // vaultDir is the folder of the vault's settings and local state.
 func vaultDir() string { return filepath.Join(seshHome(), vaultName()) }
 

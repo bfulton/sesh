@@ -229,6 +229,17 @@ printf '#!/bin/sh\necho installed\n' >"$GOBIN/sesh" && chmod +x "$GOBIN/sesh"`)
 			if err == nil || !strings.Contains(out, "downloading") || !strings.Contains(out, "go: no network") {
 				t.Errorf("got %q, %v; want both failures reported", out, err)
 			}
+			// /sesh gives both too: the download is the one to put right.
+			out, err = run(append(env, "SESH_VERSION=v8.8.8", "SESH_RELEASES="+release(t, "")), `{"hook_event_name":"UserPromptExpansion"}`, "hook")
+			var resp struct {
+				HookSpecificOutput struct{ AdditionalContext string }
+			}
+			if err != nil || json.Unmarshal([]byte(out), &resp) != nil {
+				t.Fatalf("got %q, %v; want JSON", out, err)
+			}
+			if c := resp.HookSpecificOutput.AdditionalContext; !strings.Contains(c, "404") || !strings.Contains(c, "/v8.8.8 failed; go: no network. Set SESH_BIN") {
+				t.Errorf("/sesh says %q; want both failures", c)
+			}
 		})
 	}
 	t.Run("hook gets the event", func(t *testing.T) {

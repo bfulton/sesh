@@ -29,7 +29,11 @@ func openLibrary(ctx context.Context, pull bool) (*library.Library, error) {
 	if err != nil {
 		return nil, err
 	}
-	return library.Open(ctx, s, v, cacheDir(), true)
+	lib, err := library.Open(ctx, s, v, cacheDir(), true)
+	if err == nil && lib.Skipped > 0 {
+		fmt.Fprintf(os.Stderr, "sesh: %d sessions can't be read from the storage, so they are missing here or out of date\n", lib.Skipped)
+	}
+	return lib, err
 }
 
 func libraryFlags(name string) (*flag.FlagSet, *bool) {

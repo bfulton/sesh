@@ -102,11 +102,11 @@ func main() {
 	if !ok {
 		usage()
 	}
-	if err := checkVaultName(vaultName()); err != nil {
-		fmt.Fprintln(os.Stderr, "sesh: SESH_VAULT:", err)
-		os.Exit(1)
+	err := checkVault()
+	if err == nil || os.Args[1] == "hook" { // cmdHook checks it itself, so that /sesh can say what is wrong
+		err = run(os.Args[2:])
 	}
-	if err := run(os.Args[2:]); err != nil {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "sesh:", err)
 		os.Exit(1)
 	}

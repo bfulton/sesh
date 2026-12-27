@@ -86,7 +86,8 @@ if ! exe=$(pick); then
     # The Stop hook does nothing; /sesh says why it can't run.
     case "$(cat)" in
       *'"UserPromptExpansion"'*)
-        msg="sesh printed this for the user's /sesh command: sesh couldn't be installed: $(tail -1 "$DATA/install.log" 2>/dev/null | tr -d '\000-\037'). Set SESH_BIN to a sesh binary."
+        why=$(tail -n 3 "$DATA/install.log" 2>/dev/null | tr '\n' ';' | sed 's/;$//; s/;/; /g' | tr -d '\000-\037')
+        msg="sesh printed this for the user's /sesh command: sesh couldn't be installed: $why. Set SESH_BIN to a sesh binary."
         printf '{"hookSpecificOutput":{"hookEventName":"UserPromptExpansion","additionalContext":%s}}\n' "$(printf '%s' "$msg" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')"
         ;;
     esac

@@ -199,3 +199,25 @@ func TestHookSaveRedacts(t *testing.T) {
 		t.Errorf("no scan cache: %v", err)
 	}
 }
+
+// With a SESH_VAULT that can't name a vault, /sesh says so to Claude. The
+// other hooks have no one to tell, and fail.
+func TestHookInvalidVault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("SESH_HOME", home)
+	t.Setenv("SESH_VAULT", "My Vault")
+	claudeEnv(t, true, true)
+	want := `SESH_VAULT: vault name "My Vault"`
+	for _, args := range []string{"", "list", "save"} {
+		if out := skill(t, hookInput{CommandName: skillName, CommandArgs: args}); !strings.Contains(out, want) {
+			t.Errorf("/sesh %s: %q, want %q", args, out, want)
+		}
+	}
+	var out strings.Builder
+	if err := cmdHook(strings.NewReader(`{"hook_event_name":"Stop","session_id":"live"}`), &out); err == nil || !strings.Contains(err.Error(), want) || out.Len() > 0 {
+		t.Errorf("Stop: %v, output %q; want an error", err, out.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "My Vault")); err == nil {
+		t.Error("a hook made the folder of an invalid vault")
+	}
+}

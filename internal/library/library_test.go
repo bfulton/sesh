@@ -306,3 +306,35 @@ func TestWriteCachedConcurrently(t *testing.T) {
 		t.Errorf("temporary files left: %v", left)
 	}
 }
+
+// A session whose archive someone deleted from the store is left out, and
+// the others are still there. Any other failure fails the pull, so that a
+// list isn't short because of the network.
+func TestPullWithoutAnArchive(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	key, _ := token.New()
+	v := &vault.Vault{Key: key}
+	var archive string
+	for _, id := range []string{"kept", "deleted"} {
+		p := filepath.Join(tmp, id+".jsonl")
+		os.WriteFile(p, []byte(`{"type":"user","message":{"role":"user","content":"Hello from `+id+`."}}`+"\n"), 0o600)
+		saved, err := sesh.Save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: p, SkipWorktree: true, Vault: v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive = filepath.Join(st.Root, filepath.FromSlash(vault.ArchiveName(saved.Token)))
+	}
+	if err := os.Remove(archive); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true)
+	if err != nil || len(lib.Entries) != 1 || lib.Entries[0].Session != "kept" || lib.Skipped != 1 {
+		t.Fatalf("with an archive deleted: %v, %+v", err, lib)
+	}
+	os.Mkdir(archive, 0o700) // can't be read, but is there
+	if _, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true); err == nil {
+		t.Error("a pull that failed gave a short list")
+	}
+}

@@ -48,6 +48,9 @@ func cmdHook(in io.Reader, out io.Writer) error {
 	if err := json.NewDecoder(in).Decode(&ev); err != nil {
 		return fmt.Errorf("reading hook event: %w", err)
 	}
+	if err := checkVault(); err != nil && ev.Event != "UserPromptExpansion" {
+		return err
+	}
 	switch ev.Event {
 	case "Stop", "SessionEnd":
 		if history, ok := takePending(ev.SessionID); ok && ev.Event == "Stop" {
@@ -114,6 +117,9 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	cmd, rest := "status", ""
 	if f := strings.Fields(ev.CommandArgs); len(f) > 0 {
 		cmd, rest = f[0], strings.Join(f[1:], " ")
+	}
+	if err := checkVault(); err != nil {
+		return cmd, fmt.Sprintf("sesh: %v\n", err)
 	}
 	var b strings.Builder
 	var err error
