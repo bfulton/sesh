@@ -165,8 +165,7 @@ func (d *Dir) List(_ context.Context, prefix string) ([]string, error) {
 	}
 	var names []string
 	// Only the folder that the prefix names: what else is in the store's can
-	// be unreadable, such as lost+found on a disk of its own. Unlike
-	// filepath.WalkDir, this follows a root that is a symbolic link.
+	// be unreadable, such as lost+found on a disk of its own.
 	dir := path.Clean(prefix[:strings.LastIndexByte(prefix, '/')+1])
 	err := fs.WalkDir(os.DirFS(d.Root), dir, func(name string, e fs.DirEntry, err error) error {
 		if err != nil {
