@@ -16,12 +16,10 @@ var standstill = 2 * time.Minute
 
 var transport = newTransport()
 
-// newTransport returns what carries requests to a sesh server. It limits the
-// wait for an answer, not the whole request: an archive can be large, and the
-// connection slow.
+// newTransport returns what carries requests to a sesh server. They may take
+// as long as they need: an archive can be large, and the connection slow.
 func newTransport() *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
-	t.ResponseHeaderTimeout = time.Minute
 	limitStandstill(t)
 	return t
 }
