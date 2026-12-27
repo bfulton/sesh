@@ -88,7 +88,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Files that Git LFS keeps are saved with their content, not only its pointer.
 - If the changes come to more than 64 MB, the largest are left out, and the
   save names them. A single huge file kept the whole session from being saved
-  to a sesh server.
+  to a sesh server. A `node_modules` that isn't ignored counts as one file.
 - Work in a submodule, or in another repository inside the project, still isn't
   saved, but the save and the restore now say so.
 - Saving no longer adds to the repository's `.git`, where every turn left a
@@ -123,9 +123,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Something else that answers for a sesh server, such as a login page or a
   redirect, no longer counts as a save.
 - A save to a sesh server no longer fails after 60 seconds, which a long
-  session can need on a slow connection. Only a connection that stands still
-  for two minutes is given up, also one to S3, which could hold up every other
-  save for a quarter of an hour.
+  session can need on a slow connection. The plugin's save after a turn has
+  five minutes; `sesh sync` saves a conversation that needs longer. A
+  connection on which nothing moves for two minutes, or four in a large upload,
+  is given up, also one to S3, which could hold up every other save for a
+  quarter of an hour.
 - When `/sesh save` takes longer than the three minutes Claude Code gives it,
   it says so. Claude was told that the plugin isn't enabled.
 - A folder as storage can be a symbolic link; `list`, `search` and `restore`

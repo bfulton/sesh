@@ -28,7 +28,7 @@ A save replaces the session's last one, except that what only that one has stays
 
 ## The /sesh command
 
-With the plugin installed, `/sesh COMMAND` runs a sesh command in any Claude Code session, and Claude shows what it printed, errors included. Each use is one model turn. Claude never runs it on its own, and nothing typed after `/sesh` reaches a shell. Claude Code gives a command three minutes; the plugin saves the session after the turn, also if `/sesh save` ran out of them.
+With the plugin installed, `/sesh COMMAND` runs a sesh command in any Claude Code session, and Claude shows what it printed, errors included. Each use is one model turn. Claude never runs it on its own, and nothing typed after `/sesh` reaches a shell. Claude Code gives a command three minutes. The plugin's save after the turn, which comes also if `/sesh save` ran out of them, has five. `sesh sync` takes as long as it needs, but saves only the conversation.
 
 | Command | Does |
 | --- | --- |
