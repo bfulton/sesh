@@ -52,7 +52,7 @@ Run a server:
   sesh serve [-addr :8080] [-dir path]   storage that only ever sees ciphertext
 
 In Claude Code, the plugin saves each session after every turn, and
-/sesh <command> runs these commands from any session.
+/sesh runs status, list, search, save and restore from any session.
 
 Storage is a URL: file:///path, s3://bucket/prefix, or https://your-sesh-server.
 Each vault's settings are in ~/.sesh/VAULT; the vault is SESH_VAULT, else

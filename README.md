@@ -45,15 +45,15 @@ On Windows without WSL the plugin doesn't run, but the `sesh` command does.
 
    The command prints your **vault key**, a 26-character string that is the only way to read your sessions. Keep it like a password.
 
-2. On each other computer, install sesh and copy the folder `~/.sesh/default` to the same place.
+2. On each other computer, install sesh and copy the folder `~/.sesh/default` to the same place. If that computer has a vault there already, move its folder away first: its key is the only way to read what that vault saved.
 
 3. For Claude Code on the web:
 
    1. Add the plugin to your claude.ai account: at [claude.ai/customize/plugins](https://claude.ai/customize/plugins), choose **Add > Add marketplace**, enter `bfulton/sesh`, then add sesh from it.
    2. Run `sesh env` in your terminal, and set the variables it prints in [your cloud environment's settings](https://code.claude.com/docs/en/cloud-environments#set-environment-variables). Anyone who uses that environment can read them.
-   3. If your storage isn't AWS or R2, add its host to the environment's allowed domains.
+   3. If your storage isn't AWS or R2, add its host to the environment's allowed domains. For another S3-compatible store that is `BUCKET.HOST`, or `HOST` alone with path-style addressing.
 
-   Sessions you start after that are saved.
+   Sessions you start after that are saved. `/sesh status` in one shows whether its last save worked.
 
 4. Optional: on a computer without the plugin, let Claude Code search your sessions:
 
@@ -75,11 +75,11 @@ To continue a session in a terminal:
    sesh restore SESSION
    ```
 
-   `SESSION` is a session id, a phrase from its title, or a share token. Sesh restores the session's uncommitted work on a new branch and prints a `claude --resume` command.
+   `SESSION` is a session id, a phrase from its title, or a share token. Sesh restores the session's uncommitted work on a new branch and prints a `claude --resume` command. The work comes back only in a clone of its repository that has, or can fetch, the commit it is based on, so push a new project at least once.
 
 2. Run the printed command. The session continues with its real turns.
 
-Inside a Claude Code session, run `/sesh restore SESSION` instead. In a cloud session the conversation loads into the current session, and Claude says where it stopped. `/sesh` also runs `status`, `list`, `search` and `save`; see [the reference](docs/reference.md#the-sesh-command).
+Inside a Claude Code session, run `/sesh restore SESSION` instead. In a cloud session the conversation loads into the current session, and Claude says where it stopped. A cloud session that goes on in a new container starts from a fresh clone; restore the session itself there to bring back its uncommitted work. `/sesh` also runs `status`, `list`, `search` and `save`; see [the reference](docs/reference.md#the-sesh-command).
 
 To find something from a past session, run `sesh search WORDS`, or ask an agent that has the sesh MCP server.
 
@@ -87,13 +87,15 @@ For every command, see [the reference](docs/reference.md#commands).
 
 ## Share a session
 
-Every session has a **share token**: `sesh save` prints it. Anyone with the token and access to your storage can restore that one session and nothing else. With a sesh server, they need no access of their own, only its address: `SESH_STORE=https://HOST sesh restore TOKEN`.
+Every session has a **share token**. In the session, `/sesh save` prints it; for an earlier session on this computer, `sesh save -session ID` does, with the whole id, which `sesh show` prints. Anyone with the token and access to your storage can restore that session, but no other. With a sesh server, they need no access of their own, only its address: `SESH_STORE=https://HOST sesh restore TOKEN`.
 
-Treat the token like a password for that session: it includes everything in the conversation. Before saving, sesh replaces the secrets it recognizes, such as API keys, tokens and private keys, with placeholders; see [Secrets](docs/reference.md#secrets). It can't recognize every secret.
+Treat the token like a password for that session. It opens the conversation, the uncommitted changes, and the notes Claude keeps on the project in its memory folder, which other sessions wrote too. It goes on opening the session as you continue it, and you can't take it back.
+
+Before saving, sesh replaces the secrets it recognizes, such as API keys, tokens and private keys, with placeholders; see [Secrets](docs/reference.md#secrets). It can't recognize every secret.
 
 ## Run a sesh server
 
-If you don't have a bucket, `sesh serve` provides storage that only ever sees ciphertext. Run it behind TLS, and set up your vault with `sesh init -store https://HOST`. For its access rules, see [the reference](docs/reference.md#server-access).
+If you don't have a bucket, `sesh serve` provides storage that only ever sees ciphertext. Run it behind TLS, and set up your vault with `sesh init -store https://HOST`. Anyone who can reach it can store objects on it, so limit who can, or watch its disk. For its access rules, see [the reference](docs/reference.md#server-access).
 
 ## Develop
 

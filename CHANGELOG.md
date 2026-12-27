@@ -27,7 +27,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   also refuses a bucket another account owns.
 - The plugin saves a session also when an API error ends a turn, or when you
   interrupt it, which needs Claude Code 2.1.335 or later. Until now it did so
-  only after the next turn that ended normally.
+  only after the next turn that ended normally. When an API error ends
+  `claude -p`, Claude Code can stop the plugin first; `sesh sync` then saves
+  the conversation.
 - `sesh status` lists the sessions on this device whose last save failed.
 
 ### Changed
@@ -43,6 +45,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `SESH_AWS_SESSION_TOKEN`, `SESH_AWS_REGION` and `SESH_AWS_ENDPOINT_URL_S3`.
   It no longer reads the `AWS_` variables or shared AWS config files, which
   other AWS tools share, so sesh's credentials and theirs can't mix.
+- `sesh init -store` tries the storage, and refuses one that doesn't work,
+  such as a server that isn't there or a key that may not write. It said that
+  the vault was set up, and then every save failed. It also says so if
+  another vault is in the same place.
 - `sesh restore` and `sesh show` take a title's words without quotes, and
   commands refuse arguments that they would otherwise ignore.
 - Building sesh needs Go 1.26.12 or later.
@@ -58,9 +64,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A save no longer replaces a session's last one with less than that has. When
+  a cloud session goes on in a new container, Claude Code rebuilds its
+  transcript only from the last compaction on, so the next turn's save dropped
+  everything before that from your vault, with the uncommitted work and the
+  large tool outputs. `sesh sync` did the same with an older copy of a session,
+  on another computer or from a backup. What only the last save has now stays.
 - `sesh sync` and `sesh watch` no longer erase the uncommitted work that the
   plugin saved with a session. They save the conversation, and keep the
   working copy of the session's last save.
+- Nor does a save that can't capture the working copy, such as one after the
+  session moved to a folder that is no repository, or `sesh save` of an
+  earlier session, which took the folder it ran in for the session's. Name a
+  folder with `-dir` to capture that.
+- A session that sesh first saves after such a compaction keeps its summary,
+  the only record of what came before, for `show`, `search`, `restore` and the
+  MCP server, and gets its title from a prompt instead of the summary.
+- In a cloud session, `/sesh restore` of the session itself brings back its
+  uncommitted work, and no longer loads its history a second time.
 - After a change of storage, `sesh sync` saves every session to the new one.
   It skipped those it had saved to the old one.
 - `sesh sync` saves what was added to a session while the plugin was saving
@@ -70,15 +91,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Restoring a share token that isn't in an S3 store says so, also when the
   credentials can't list the whole bucket. S3 reports a missing object as
   access denied then, and sesh passed that on.
-- A session whose archive was deleted from the store no longer fails `list`,
-  `search` and `show` for the whole vault. It is left out, with a note.
+- A session whose archive was deleted from the store, or is damaged, no longer
+  fails `list`, `search` and `show` for the whole vault. It is left out, with
+  a note. Storage in a folder now writes each file to the disk before it
+  replaces the old one, so that a crash doesn't cut it short.
 - While the store can't be reached, the MCP server asks it at most once a
   minute. It asked on every call, which could take over a minute each time.
 - The MCP server sees a session restored on this device at once. It missed
   one restored within a few milliseconds of its last read until its next
   pull, up to a minute later, because it compared the cache folder's
   modification time, which comes from a coarse clock, with its own.
-- Two sesh processes that download the same sessions at once no longer fail.
+- Two sesh processes that download the same sessions at once no longer fail,
+  and `sesh save` takes turns with the plugin and `sesh sync`.
 - When the plugin can't install sesh, `/sesh` also says why the download
   failed. It said only that Go isn't installed.
 - On Windows, a folder works as storage, which is what `sesh init` sets up by

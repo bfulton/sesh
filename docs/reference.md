@@ -11,10 +11,10 @@ Commands, settings and formats. For how to set up and use sesh, see the [README]
 | `sesh key [VAULT]` | Prints the vault key. Refuses inside Claude Code, whose transcript would keep it |
 | `sesh status [VAULT]` | Shows the vault, the storage URL with any credentials hidden, whether redaction is on, the last hook run, and the sessions on this device whose last save failed |
 | `sesh version` | Prints the release this binary was built for; for another build, the version Go recorded, or `dev` |
-| `sesh save [-transcript FILE] [-session ID] [-dir DIR]` | Saves a session and its working copy, and prints its share token. Inside Claude Code, the current session is the default |
+| `sesh save [-transcript FILE] [-session ID] [-dir DIR]` | Saves a session and its working copy, and prints its share token. Inside Claude Code, the current session is the default. A session you name keeps the working copy of its last save, unless `-dir` names a folder to capture |
 | `sesh sync [-q]` | Saves the conversation of every Claude Code session on this device that changed since it was last saved to this storage. The working copy that the plugin or `sesh save` saved with a session stays as it was |
 | `sesh watch [-every 1m]` | Runs `sesh sync` repeatedly |
-| `sesh restore [-dir DIR] [-budget BYTES] [-o FILE] TARGET` | Restores a session's working copy on a new branch and writes its conversation as a new Claude Code session; prints the `claude --resume` command. In a cloud session it prints the rendered history instead. Either way the session joins this device's library |
+| `sesh restore [-dir DIR] [-budget BYTES] [-o FILE] TARGET` | Restores a session's working copy on a new branch and writes its conversation as a new Claude Code session, with the project's memory files that aren't there yet; prints the `claude --resume` command. In a cloud session it prints the rendered history instead. Either way the session joins this device's library |
 | `sesh list [-n 20] [-offline]` | Lists sessions, most recently active first |
 | `sesh search [-n 10] [-offline] WORDS` | Searches every session's messages and titles |
 | `sesh show [-budget BYTES] [-offline] TARGET` | Prints a session's conversation |
@@ -23,6 +23,8 @@ Commands, settings and formats. For how to set up and use sesh, see the [README]
 | `sesh hook` | Handles a Claude Code hook event on stdin: `Stop`, `StopFailure` and `Interrupt` save the session, and `UserPromptExpansion` runs a `/sesh` command. The plugin runs it |
 
 `TARGET` is a session id, a unique prefix of one, or a phrase from the session's title; for `sesh restore`, also a share token. `-offline` uses this device's copy of the vault without checking the store.
+
+A save replaces the session's last one, except that what only that one has stays: turns, tool outputs and memory files that the copy of the session here lacks, such as in a cloud session's new container, on another computer or in a backup. Its working copy stays too if none can be captured here, or if another device saved it and there are no changes here yet. For why, see [the design](design.md#keep).
 
 ## The /sesh command
 
@@ -34,7 +36,7 @@ With the plugin installed, `/sesh COMMAND` runs a sesh command in any Claude Cod
 | `/sesh list` | Lists your sessions |
 | `/sesh search WORDS` | Shows matching sessions |
 | `/sesh save` | Saves now and shows the share token |
-| `/sesh restore TARGET` | Restores the working copy on a new branch. In a terminal session, prints a `claude --resume` command for the real turns; in a cloud session, Claude says where the session stopped from the end of its history, and the whole history (`SESH_BUDGET`, 100 KB by default) joins this session when that turn ends |
+| `/sesh restore TARGET` | Restores the working copy on a new branch. In a terminal session, prints a `claude --resume` command for the real turns; in a cloud session, Claude says where the session stopped from the end of its history, and the whole history (`SESH_BUDGET`, 100 KB by default) joins this session when that turn ends. Of the session itself it restores only the working copy, which a cloud session's new container doesn't have |
 
 `/sesh` alone shows the status. `TARGET` and `WORDS` are everything after the command word.
 
@@ -60,9 +62,13 @@ A vault is a key, its storage and its settings, in a folder `~/.sesh/VAULT`. ses
 | Key | Makes a new one, or takes `KEY` or `SESH_KEY`, the key of the same vault on another device. A vault that has a key keeps it |
 | Storage | With `-aws`, sets up an S3 bucket [as below](#aws). With `-store`, takes a [URL](#storage), and for an `s3://` URL saves the S3 settings of the `SESH_` variables with the vault. With neither, a new vault gets the folder `~/.sesh/VAULT/store`, which only this device can reach |
 
-It refuses storage that sesh can't use, such as an `s3://` URL without credentials, or a [public bucket](#public-buckets).
+It tries the storage before the vault uses it, and refuses any that doesn't work, and a [public bucket](#public-buckets). To try an S3 store or a folder, it lists, writes and reads an empty object there, `v1/check/<vault id>`; from a sesh server it asks for the vault's list of sessions.
 
-Giving a vault other storage moves nothing. `sesh sync` then saves the conversations on this device to the new storage. To keep everything, including working copies and sessions from other devices, copy the old storage's `v1` folder to the new one, for example with `aws s3 cp --recursive ~/.sesh/default/store/v1 s3://my-bucket/default/v1`.
+Several vaults can share a store, for example a folder that you and a colleague use, so with `-store` it only says that another vault is there. If that one is yours, from another computer, copy its folder here instead, or neither computer sees the other's sessions.
+
+Giving a vault other storage moves nothing. To keep everything, including working copies and sessions from other devices, copy the old storage's `v1` folder to the new one right after `sesh init`, before anything is saved there, since the copy replaces newer saves: for example with `aws s3 cp --recursive ~/.sesh/default/store/v1 s3://my-bucket/default/v1`. Then run `sesh sync`, which saves the conversations on this device that changed since, or, without a copy, all of them.
+
+A vault is renamed with its folder: after `~/.sesh/default` is moved to `~/.sesh/old`, it is the vault `old`. If its storage was in that folder, tell it the new path with `sesh init -store file://$HOME/.sesh/old/store old`.
 
 ## Configuration
 
@@ -71,16 +77,17 @@ Everything is in `~/.sesh/`, or `$SESH_HOME`:
 | File | Holds |
 | --- | --- |
 | `VAULT/config` | `key=value` settings: `store`, `redact`, and the S3 settings `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `aws_region`, `aws_account_id`, `aws_endpoint_url_s3` and `s3_path_style`. Each variable below overrides its setting |
+| `VAULT/config.new` | What `sesh init -aws` set up and couldn't check yet; it goes on from there when you run it again |
 | `VAULT/key` | The vault key |
 | `VAULT/store/` | The vault's storage, if `sesh init` got neither `-aws` nor `-store` |
-| `VAULT/state/` | For each storage, each transcript's size and modification time when it was last saved, or why that failed |
+| `VAULT/state/` | For each storage, what this device last saved of each session: when, the transcript's size, modification time and SHA-256, and whether that save has more than there is here; or why it failed |
 | `VAULT/cache/` | For each storage, this device's decrypted copy of the vault |
 | `VAULT/scanned/` | For each session, named by a hash of its id, hashes of the content already scanned for secrets, and redacted copies of what held secrets; never a secret |
 | `VAULT/tokens/` | Share tokens for sessions saved without a vault |
 | `VAULT/bucket-checked.json` | When an AWS bucket last passed the [public access check](#public-buckets) |
 | `hook-status.json` | The result of the last hook run |
 | `pending/` | The history of a session restored in a cloud session, until the turn ends |
-| `save.lock` | A lock: the saves of the plugin and of `sesh sync` take turns |
+| `save.lock` | A lock: the saves of the plugin, `sesh save` and `sesh sync` take turns |
 | `plugin/` | The plugin's sesh binary, if Claude Code gives the plugin no folder of its own |
 | `server/` | The objects of `sesh serve` without `-dir` |
 
@@ -106,14 +113,14 @@ An `s3://` store uses these settings only, never the `AWS_` variables or the sha
 
 ### AWS
 
-`sesh init -aws BUCKET[/PREFIX] [VAULT]` sets up a vault's storage at `s3://BUCKET/PREFIX/VAULT`, with the AWS credentials and region other AWS tools use, such as `AWS_PROFILE` or `~/.aws/credentials`. They need to create buckets and IAM users, and are used for nothing else. If the profile needs an MFA code, sesh asks for it.
+`sesh init -aws BUCKET[/PREFIX] [VAULT]` sets up a vault's storage at `s3://BUCKET/PREFIX/VAULT`, with the AWS credentials and region other AWS tools use, such as `AWS_PROFILE` or `~/.aws/credentials`. It also takes that whole URL, as `sesh status` shows it: a prefix that ends in the vault's name doesn't get it twice. The credentials need to create buckets and IAM users, and are used for nothing else. If the profile needs an MFA code, sesh asks for it.
 
 1. If there is no bucket `BUCKET`, it creates one in `-region`, else the configured region, else `us-east-1`, and turns on all four of its Block Public Access settings. An existing bucket keeps its region. It must belong to the credentials' account, and must already block public access [as below](#public-buckets).
 2. It refuses a place that already holds a vault with another key, such as the one you set up on another computer, and says how to use that vault here.
 3. It creates the IAM user `sesh-VAULT-HASH`, with a hash of the bucket and prefix, under the path `/sesh/`, unless it exists.
 4. It gives the user one inline policy, `sesh`: `s3:GetObject` and `s3:PutObject` on `BUCKET/PREFIX/VAULT/v1/*`, `s3:ListBucket` on the bucket for keys under that prefix, and `s3:GetBucketPublicAccessBlock` on the bucket. sesh never deletes, so the user can't either.
-5. It creates an access key for the user, unless the vault's `config` has one for this storage that is still active in IAM, and writes it there with the storage, region and account.
-6. It checks that the new key can list the vault's objects, write and read one, and read the bucket's Block Public Access settings, and waits up to 90 seconds for that, since IAM takes a few seconds to make a new key work. The object, `v1/check/<vault id>`, is empty and stays: it also shows step 2 a vault that has no sessions yet.
+5. It creates an access key for the user, unless the vault has one for this storage that is still active in IAM, and writes it to `config.new` with the storage, region and account.
+6. It checks that the new key can list the vault's objects, write and read one, and read the bucket's Block Public Access settings, and waits up to 90 seconds for that, since IAM takes a few seconds to make a new key work. Then `config.new` becomes `config`. Until then the vault keeps the storage it has, also if the check fails or you stop it; run it again to go on with the same access key. The object, `v1/check/<vault id>`, is empty and stays: it also shows step 2 a vault that has no sessions yet.
 
 Running it again resets the policy and keeps the access key. Each vault has its own user, so its access key can't reach the objects of another vault.
 
@@ -168,7 +175,7 @@ Objects are named, under an s3 store's prefix:
 ```
 v1/s/<archive id>               one session's archive, sealed under its share token
 v1/c/<vault id>/<entry id>      one catalog entry, sealed under the catalog key
-v1/check/<vault id>             empty, written by sesh init -aws
+v1/check/<vault id>             empty, written by sesh init to try the storage
 ```
 
 A **catalog entry** is JSON: session id, source, title, working directory, repo, branch, start, last activity, save time, message count, transcript size, share token and host. It is sealed with AES-256-GCM, with its object name as associated data.
@@ -209,13 +216,13 @@ HKDF over a share token derives its archive's encryption key (`sesh key v1`) and
 | `v1/s/<id>` | Anyone | The bearer that first wrote it | No one |
 | `v1/c/<vault>/…` | The vault's owner; others get 404 | The vault's owner | The vault's owner; others get an empty list |
 
-A vault's owner is the first bearer to write in it. Bearers are stored as SHA-256 hashes. Objects are capped at 256 MB.
+A vault's owner is the first bearer to write in it. Bearers are stored as SHA-256 hashes. Any client that can reach the server can store new objects, of up to 256 MB each.
 
 ## Plugin files
 
 | File | Contents |
 | --- | --- |
-| `plugin/hooks/hooks.json` | The hooks that save the session after each turn, `Stop`, or `StopFailure` and `Interrupt` for a turn that an API error or you ended, and the `/sesh` command's `UserPromptExpansion` hook. All run `scripts/sesh hook`. Claude Code has the `Interrupt` hook since 2.1.335; before that, an interrupted turn is saved with the next one |
+| `plugin/hooks/hooks.json` | The hooks that save the session after each turn, `Stop`, or `StopFailure` and `Interrupt` for a turn that an API error or you ended, and the `/sesh` command's `UserPromptExpansion` hook. All run `scripts/sesh hook`. Claude Code has the `Interrupt` hook since 2.1.335; before that, an interrupted turn is saved with the next one. When an API error ends `claude -p`, Claude Code can stop the hook before it has saved; `sesh sync` then saves the conversation |
 | `plugin/skills/sesh/SKILL.md` | The `/sesh` command |
 | `plugin/.mcp.json` | The MCP server |
 | `plugin/scripts/sesh` | Runs `$SESH_BIN`, else the copy it installed, else installs one, once per `SESH_VERSION`: it downloads the release binary for this OS and CPU and checks it against the release's `SHA256SUMS`, and falls back to `go install`. It never runs a `sesh` from `PATH` |
