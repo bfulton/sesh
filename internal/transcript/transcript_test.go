@@ -136,11 +136,18 @@ func TestTrim(t *testing.T) {
 	}
 }
 
+// The names that Claude Code 2.1.358 gives such folders.
 func TestProjectDir(t *testing.T) {
-	got := ProjectDir("/root", "/tmp/claude-0/-home-user-sesh/a.b_c d")
-	want := filepath.Join("/root", ".claude", "projects", "-tmp-claude-0--home-user-sesh-a-b-c-d")
-	if got != want {
-		t.Errorf("ProjectDir = %q, want %q", got, want)
+	for cwd, name := range map[string]string{
+		"/tmp/claude-0/-home-user-sesh/a.b_c d": "-tmp-claude-0--home-user-sesh-a-b-c-d",
+		"/home/me/café 日本 🙂":                    "-home-me-caf-------",
+		"/home/me/" + strings.Repeat("x", 191):  "-home-me-" + strings.Repeat("x", 191),
+		"/home/me/" + strings.Repeat("x", 192):  "-home-me-" + strings.Repeat("x", 191) + "-9aaahi",
+		"/home/me/" + strings.Repeat("y", 192):  "-home-me-" + strings.Repeat("y", 191) + "-eyqane",
+	} {
+		if got, want := ProjectDir("/root", cwd), filepath.Join("/root", ".claude", "projects", name); got != want {
+			t.Errorf("ProjectDir(%q) = %q, want %q", cwd, got, want)
+		}
 	}
 }
 

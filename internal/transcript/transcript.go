@@ -10,21 +10,31 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // ProjectDir returns the directory where Claude Code keeps transcripts for
 // sessions started in cwd: ~/.claude/projects/<cwd with every character
-// other than an ASCII letter or digit replaced by ->.
+// other than an ASCII letter or digit replaced by ->. It cuts a name after
+// 200 characters and adds a hash of cwd. Its characters are those of
+// JavaScript, UTF-16 code units.
 func ProjectDir(home, cwd string) string {
-	enc := []byte(cwd)
-	for i, c := range enc {
+	var hash int32
+	var name []byte
+	for _, c := range utf16.Encode([]rune(cwd)) {
+		hash = hash*31 + int32(c)
 		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9') {
-			enc[i] = '-'
+			c = '-'
 		}
+		name = append(name, byte(c))
 	}
-	return filepath.Join(home, ".claude", "projects", string(enc))
+	if len(name) > 200 {
+		name = strconv.AppendInt(append(name[:200], '-'), max(int64(hash), -int64(hash)), 36)
+	}
+	return filepath.Join(home, ".claude", "projects", string(name))
 }
 
 // Folder returns the folder that the session with the transcript at path

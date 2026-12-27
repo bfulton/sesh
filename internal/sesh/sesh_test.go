@@ -441,12 +441,20 @@ func TestSessionFilesTravel(t *testing.T) {
 }
 
 // Claude Code keeps one folder of notes for a repository, which sessions in
-// its subfolders and linked worktrees use too.
+// its subfolders and linked worktrees use too. It names folders by their path
+// without links.
 func TestMemoryOfRepository(t *testing.T) {
-	dst := repo(t)()
 	src, err := filepath.EvalSymlinks(repo(t)())
 	if err != nil {
 		t.Fatal(err)
+	}
+	dst, err := filepath.EvalSymlinks(repo(t)())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dst, link); err != nil {
+		t.Skip(err)
 	}
 	tree := filepath.Join(t.TempDir(), "tree")
 	run(t, src, "git", "worktree", "add", "-q", "-b", "feat", tree)
@@ -465,9 +473,12 @@ func TestMemoryOfRepository(t *testing.T) {
 			t.Fatal(err)
 		}
 		o.Last = &save.Last
-		res, err := Restore(context.Background(), RestoreOptions{Store: st, Token: save.Token, Dir: filepath.Join(dst, "api"), Native: true, Home: home2})
+		res, err := Restore(context.Background(), RestoreOptions{Store: st, Token: save.Token, Dir: filepath.Join(link, "api"), Native: true, Home: home2})
 		if err != nil || res.NativeErr != "" {
 			t.Fatal(err, res.NativeErr)
+		}
+		if got, want := filepath.Dir(res.NativePath), transcript.ProjectDir(home2, filepath.Join(dst, "api")); got != want {
+			t.Errorf("%s: restored in %s, want %s", what, got, want)
 		}
 		there := filepath.Join(transcript.ProjectDir(home2, dst), "memory", "MEMORY.md")
 		if b, _ := os.ReadFile(there); string(b) != "- prefers Go\n" {

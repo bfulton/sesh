@@ -372,12 +372,12 @@ func Restore(ctx context.Context, o RestoreOptions) (*RestoreResult, error) {
 		id, err := newSessionID()
 		if err == nil {
 			res.NativePath, err = transcript.WriteNative(a.Transcript, transcript.Native{
-				Home: o.Home, Cwd: absDir(o.Dir), SessionID: id,
+				Home: o.Home, Cwd: realDir(o.Dir), SessionID: id,
 				SideDir: m.SessionDir, Files: a.Files,
 			})
 		}
 		if err == nil {
-			err = writeMemory(memoryDir(filepath.Dir(res.NativePath), absDir(o.Dir)), a.Memory)
+			err = writeMemory(memoryDir(filepath.Dir(res.NativePath), realDir(o.Dir)), a.Memory)
 		}
 		if err != nil {
 			res.NativeErr = err.Error()
@@ -423,9 +423,14 @@ func newSessionID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }
 
-func absDir(dir string) string {
+// realDir returns the path of dir without links, by which Claude Code knows
+// the folder it runs in.
+func realDir(dir string) string {
 	if a, err := filepath.Abs(dir); err == nil {
-		return a
+		dir = a
+	}
+	if r, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = r
 	}
 	return dir
 }
