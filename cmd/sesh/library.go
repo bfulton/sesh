@@ -25,11 +25,15 @@ func openLibrary(ctx context.Context, pull bool) (*library.Library, error) {
 	if !pull {
 		return library.Open(ctx, nil, v, cacheDir(), false)
 	}
-	s, err := openStore()
+	s, err := openStore(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return library.Open(ctx, s, v, cacheDir(), true)
+	lib, err := library.Open(ctx, s, v, cacheDir(), true)
+	if err == nil && lib.Skipped > 0 {
+		fmt.Fprintf(os.Stderr, "sesh: %d sessions can't be read from the storage, so they are missing here or out of date\n", lib.Skipped)
+	}
+	return lib, err
 }
 
 func libraryFlags(name string) (*flag.FlagSet, *bool) {
@@ -42,6 +46,9 @@ func cmdList(args []string) error {
 	fs, offline := libraryFlags("list")
 	n := fs.Int("n", 20, "how many sessions to show")
 	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	return listSessions(os.Stdout, *n, *offline)
 }
 
@@ -97,14 +104,14 @@ func cmdShow(args []string) error {
 	fs, offline := libraryFlags("show")
 	size := fs.Int("budget", 1<<30, "maximum size in bytes")
 	fs.Parse(args)
-	if fs.NArg() != 1 {
+	if fs.NArg() == 0 {
 		return errors.New("usage: sesh show <session id or title words>")
 	}
 	lib, err := openLibrary(context.Background(), !*offline)
 	if err != nil {
 		return err
 	}
-	e, err := pickOne(lib, fs.Arg(0))
+	e, err := pickOne(lib, strings.Join(fs.Args(), " "))
 	if err != nil {
 		return err
 	}
@@ -146,7 +153,7 @@ func formatEntry(lib *library.Library, e vault.Entry) string {
 }
 
 func formatHit(lib *library.Library, h library.Hit) string {
-	label := map[string]string{"user": "you", "assistant": "agent", "tool_call": "tool", "tool_result": "output"}[h.Kind]
+	label := map[string]string{"user": "you", "assistant": "agent", "tool_call": "tool", "tool_result": "output", "summary": "summary"}[h.Kind]
 	if h.Seq < 0 {
 		label = "title"
 	}

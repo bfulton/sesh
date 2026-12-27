@@ -136,11 +136,28 @@ func TestTrim(t *testing.T) {
 	}
 }
 
+// The names that Claude Code 2.1.358 gives such folders.
 func TestProjectDir(t *testing.T) {
-	got := ProjectDir("/root", "/tmp/claude-0/-home-user-sesh/a.b_c d")
-	want := filepath.Join("/root", ".claude", "projects", "-tmp-claude-0--home-user-sesh-a-b-c-d")
-	if got != want {
-		t.Errorf("ProjectDir = %q, want %q", got, want)
+	for cwd, name := range map[string]string{
+		"/tmp/claude-0/-home-user-sesh/a.b_c d": "-tmp-claude-0--home-user-sesh-a-b-c-d",
+		"/home/me/café 日本 🙂":                    "-home-me-caf-------",
+		"/home/me/" + strings.Repeat("x", 191):  "-home-me-" + strings.Repeat("x", 191),
+		"/home/me/" + strings.Repeat("x", 192):  "-home-me-" + strings.Repeat("x", 191) + "-9aaahi",
+		"/home/me/" + strings.Repeat("y", 192):  "-home-me-" + strings.Repeat("y", 191) + "-eyqane",
+	} {
+		if got, want := ProjectDir("/root", cwd), filepath.Join("/root", ".claude", "projects", name); got != want {
+			t.Errorf("ProjectDir(%q) = %q, want %q", cwd, got, want)
+		}
+	}
+}
+
+func TestFolder(t *testing.T) {
+	in := "not JSON\n" + `{"type":"summary"}` + "\n" + `{"type":"user","cwd":"/elsewhere"}` + "\n" +
+		`{"type":"user","cwd":"/home/u/my.app"}` + "\n" + `{"type":"user","cwd":"/home/u/my-app"}` + "\n"
+	for dir, want := range map[string]string{"-home-u-my-app": "/home/u/my.app", "-elsewhere": "/elsewhere", "-moved-away": ""} {
+		if got := Folder(filepath.Join("/h/.claude/projects", dir, "s.jsonl"), []byte(in)); got != want {
+			t.Errorf("in %s: %q, want %q", dir, got, want)
+		}
 	}
 }
 
@@ -224,6 +241,14 @@ func TestReadMeta(t *testing.T) {
 	if m.Title != "Fix the login bug" {
 		t.Errorf("fallback title = %q", m.Title)
 	}
+	// A prompt with a picture, after a note that another was interrupted.
+	m = ReadMeta([]byte(`{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>a.go</ide_opened_file>"},{"type":"image"},{"type":"text","text":"What is this?"}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}
+`))
+	if m.Title != "What is this?" || m.Messages != 2 {
+		t.Errorf("with a picture: %+v", m)
+	}
 }
 
 // Claude Code moves a session by moving its transcript and appending a
@@ -277,6 +302,54 @@ func TestReadResumable(t *testing.T) {
 	}
 }
 
+// A compaction's summary stands for the turns before it where they are missing,
+// as in the transcript that Claude Code rebuilds in a new container.
+func TestSummaryOfMissingTurns(t *testing.T) {
+	said := func(uuid, parent, text string) string {
+		return `{"type":"user","uuid":"` + uuid + `","parentUuid":"` + parent + `","message":{"role":"user","content":"` + text + `"}}` + "\n"
+	}
+	compacted := func(n, last string) string {
+		return `{"type":"system","subtype":"compact_boundary","uuid":"b` + n + `","parentUuid":null,"logicalParentUuid":"` + last + `"}
+{"type":"user","uuid":"s` + n + `","parentUuid":"b` + n + `","isCompactSummary":true,"message":{"role":"user","content":"Summary ` + n + `"}}
+`
+	}
+	first := `{"type":"mode","mode":"default"}` + "\n" + said("u1", "", "one") + said("u2", "u1", "two")
+	second := compacted("1", "u2") + said("u3", "s1", "three") + said("u4", "u3", "four")
+	third := compacted("2", "u4") + said("u5", "s2", "five")
+	for _, c := range []struct{ name, in, want, title string }{
+		{"whole", first + second + third, "one two three four five", "one"},
+		{"from the first compaction on", second + third, "summary: Summary 1, three four five", "three"},
+		{"from the last one on", third, "summary: Summary 2, five", "five"},
+		{"with the end of the turn before it", said("u4", "u3", "four") + third, "four, summary: Summary 2, five", "four"},
+		{"without the turns between two saves", first + third, "one two, summary: Summary 2, five", "one"},
+		{"with a turn missing", first + strings.Replace(second, `"uuid":"u3"`, `"uuid":"x"`, 1) + third, "one two three four, summary: Summary 2, five", "one"},
+	} {
+		entries, err := Parse([]byte(c.in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got strings.Builder
+		for _, e := range entries {
+			if e.Kind == "summary" {
+				got.WriteString(", summary: " + e.Text + ",")
+			} else {
+				got.WriteString(" " + e.Text)
+			}
+		}
+		if g := strings.Trim(got.String(), ", "); g != c.want {
+			t.Errorf("%s: %s, want %s", c.name, g, c.want)
+		}
+		m := ReadMeta([]byte(c.in))
+		if n := strings.Count(c.in, `"type":"user"`) - strings.Count(c.in, "isCompactSummary"); m.Title != c.title || m.Messages != n {
+			t.Errorf("%s: title %q and %d messages, want %q and %d", c.name, m.Title, m.Messages, c.title, n)
+		}
+	}
+	entries, _ := Parse([]byte(third))
+	if r := Render(entries, "", "", 10000); !strings.Contains(r, "\n--- summary of turns that this record doesn't have\nSummary 2\n\n--- user\nfive\n") {
+		t.Errorf("rendered as:\n%s", r)
+	}
+}
+
 // Issue #2: a copy must not carry the original's live bindings, and leaving
 // out a message must not break the chain claude --resume follows.
 func TestWriteNativeDropsBindings(t *testing.T) {
@@ -284,7 +357,9 @@ func TestWriteNativeDropsBindings(t *testing.T) {
 	in := `{"type":"user","sessionId":"old","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"hi"}}
 {"type":"system","subtype":"bridge_status","sessionId":"old","uuid":"b1","parentUuid":"u1","url":"https://claude.ai/code/session_X"}
 {"type":"system","subtype":"bridge_status","sessionId":"old","uuid":"b2","parentUuid":"b1","url":"https://claude.ai/code/session_X"}
-{"type":"assistant","sessionId":"old","uuid":"a1","parentUuid":"b2","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}
+{"type":"attachment","sessionId":"old","uuid":"p1","parentUuid":"b2","attachment":{"type":"prompt_snapshot","prompt":"memory at /orig/memory"}}
+{"type":"attachment","sessionId":"old","uuid":"p2","parentUuid":"p1","attachment":{"type":"file","path":"/orig/file"}}
+{"type":"assistant","sessionId":"old","uuid":"a1","parentUuid":"p1","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}
 {"type":"system","subtype":"compact_boundary","sessionId":"old","uuid":"c1","parentUuid":null,"logicalParentUuid":"b2"}
 {"type":"bridge-session","sessionId":"old","bridgeSessionId":"cse_X","lastSequenceNum":14500}
 {"type":"worktree-state","sessionId":"old","worktreeSession":{"worktreePath":"/orig/wt"}}
@@ -300,18 +375,21 @@ func TestWriteNativeDropsBindings(t *testing.T) {
 	}
 	data, _ := os.ReadFile(path)
 	out := string(data)
-	for _, gone := range []string{"cse_X", "session_X", "bridge-session", "worktree-state", "relocated", "dev-mods", "artifact-", `"b1"`, `"b2"`} {
+	for _, gone := range []string{"cse_X", "session_X", "bridge-session", "worktree-state", "relocated", "dev-mods", "artifact-", "prompt_snapshot", `"b1"`, `"b2"`, `"p1"`} {
 		if strings.Contains(out, gone) {
 			t.Errorf("%s survived:\n%s", gone, out)
 		}
 	}
-	for _, keep := range []string{`"parentUuid":"u1"`, `"logicalParentUuid":"u1"`, `"customTitle":"kept"`, `"text":"hello"`} {
+	for _, keep := range []string{`"parentUuid":"u1"`, `"logicalParentUuid":"u1"`, `"customTitle":"kept"`, `"text":"hello"`, `"path":"/orig/file"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("missing %s:\n%s", keep, out)
 		}
 	}
-	if n := strings.Count(out, "\n"); n != 4 {
-		t.Errorf("wrote %d records, want 4:\n%s", n, out)
+	if n := strings.Count(out, `"parentUuid":"u1"`); n != 2 {
+		t.Errorf("%d messages follow u1, want 2:\n%s", n, out)
+	}
+	if n := strings.Count(out, "\n"); n != 5 {
+		t.Errorf("wrote %d records, want 5:\n%s", n, out)
 	}
 }
 

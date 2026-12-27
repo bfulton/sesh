@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
@@ -30,7 +32,7 @@ type S3 struct {
 type S3Config struct {
 	AccessKeyID, SecretAccessKey string // required
 	SessionToken                 string // for temporary credentials
-	Region                       string // default "auto"
+	Region                       string // the bucket's, required for AWS; default "auto" with an Endpoint
 	Endpoint                     string // for stores other than AWS, such as R2 or MinIO
 	PathStyle                    bool   // for stores that need path-style addressing
 	AccountID                    string // if set, the AWS account that must own the bucket
@@ -41,10 +43,14 @@ func NewS3(bucket, prefix string, c S3Config) (*S3, error) {
 	if c.AccessKeyID == "" || c.SecretAccessKey == "" {
 		return nil, errors.New("an s3 store needs credentials: run sesh init -aws, or set SESH_AWS_ACCESS_KEY_ID and SESH_AWS_SECRET_ACCESS_KEY")
 	}
+	if c.Region == "" && c.Endpoint == "" {
+		return nil, errors.New("an s3 store on AWS needs its bucket's region: set SESH_AWS_REGION. Another S3-compatible store needs its endpoint: set SESH_AWS_ENDPOINT_URL_S3")
+	}
 	o := s3.Options{
 		Region:       "auto",
 		Credentials:  credentials.NewStaticCredentialsProvider(c.AccessKeyID, c.SecretAccessKey, c.SessionToken),
 		UsePathStyle: c.PathStyle,
+		HTTPClient:   awshttp.NewBuildableClient().WithTransportOptions(limitStandstill),
 	}
 	if c.Region != "" {
 		o.Region = c.Region
@@ -93,7 +99,7 @@ func (s *S3) Get(ctx context.Context, name string) ([]byte, error) {
 		ExpectedBucketOwner: s.owner(),
 	})
 	var nsk *types.NoSuchKey
-	if errors.As(err, &nsk) {
+	if errors.As(err, &nsk) || s.deniedMissing(ctx, name, err) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -101,6 +107,19 @@ func (s *S3) Get(ctx context.Context, name string) ([]byte, error) {
 	}
 	defer out.Body.Close()
 	return io.ReadAll(out.Body)
+}
+
+// deniedMissing reports whether err, from getting name, is S3 denying access
+// to an object that isn't there. S3 says NoSuchKey only to credentials that
+// can list the whole bucket; those sesh init -aws makes can list the vault's
+// keys alone, and get AccessDenied instead.
+func (s *S3) deniedMissing(ctx context.Context, name string, err error) bool {
+	var ae smithy.APIError
+	if !errors.As(err, &ae) || ae.ErrorCode() != "AccessDenied" {
+		return false
+	}
+	names, err := s.List(ctx, name)
+	return err == nil && !slices.Contains(names, name)
 }
 
 func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {

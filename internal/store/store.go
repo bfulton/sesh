@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -51,14 +52,20 @@ func checkPrefix(prefix string) error {
 func Open(raw string, s3c S3Config) (Store, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
+		// Its own message has the whole URL, which can hold a password.
+		if ue := (*url.Error)(nil); errors.As(err, &ue) {
+			err = ue.Err
+		}
 		return nil, fmt.Errorf("store URL: %w", err)
 	}
 	switch u.Scheme {
 	case "file":
-		if u.Path == "" {
-			return nil, errors.New("file store URL needs a path, like file:///var/sesh")
+		// file://~/sesh names a host, ~, and what follows a # or ? isn't part
+		// of the path: refused, rather than using some other folder.
+		if u.Path == "" || u.Host != "" && u.Host != "localhost" || u.RawQuery != "" || u.Fragment != "" {
+			return nil, errors.New("a file store URL needs a full path, like file:///var/sesh, with %23 for a # and %3F for a ?")
 		}
-		return &Dir{Root: u.Path}, nil
+		return &Dir{Root: filePath(u.Path)}, nil
 	case "s3":
 		if u.Host == "" {
 			return nil, errors.New("s3 store URL needs a bucket, like s3://my-bucket/prefix")
@@ -67,8 +74,39 @@ func Open(raw string, s3c S3Config) (Store, error) {
 	case "http", "https":
 		return NewRemote(raw)
 	default:
-		return nil, fmt.Errorf("unsupported store %q: use file:///path, s3://bucket/prefix or https://host", raw)
+		return nil, fmt.Errorf("unsupported store %q: use file:///path, s3://bucket/prefix or https://host", Redact(raw))
 	}
+}
+
+// Redact returns a store's URL for showing, without its user information,
+// which can hold a password.
+func Redact(raw string) string {
+	scheme, rest, ok := strings.Cut(raw, "://")
+	if !ok {
+		return raw
+	}
+	host, _, _ := strings.Cut(rest, "/")
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		return scheme + "://…" + rest[i:]
+	}
+	return raw
+}
+
+// FileURL returns the URL of a store in the folder dir, a full path.
+func FileURL(dir string) string {
+	p := filepath.ToSlash(dir)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p // C:/Users/me on Windows, in a URL /C:/Users/me
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String()
+}
+
+// filePath returns the folder that a file URL's path names.
+func filePath(p string) string {
+	if q := strings.TrimPrefix(p, "/"); filepath.VolumeName(q) != "" {
+		p = q
+	}
+	return filepath.FromSlash(p)
 }
 
 // Dir is a store in a local directory.
@@ -81,7 +119,8 @@ func (d *Dir) path(name string) (string, error) {
 	return filepath.Join(d.Root, filepath.FromSlash(name)), nil
 }
 
-// Put writes atomically: a reader sees the old object or the new one, never a partial one.
+// Put writes atomically: a reader sees the old object or the new one, never
+// a partial one, even after a crash.
 func (d *Dir) Put(_ context.Context, name string, data []byte) error {
 	p, err := d.path(name)
 	if err != nil {
@@ -95,11 +134,14 @@ func (d *Dir) Put(_ context.Context, name string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Close(); err != nil {
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), p)
@@ -122,7 +164,10 @@ func (d *Dir) List(_ context.Context, prefix string) ([]string, error) {
 		return nil, err
 	}
 	var names []string
-	err := filepath.WalkDir(d.Root, func(p string, e fs.DirEntry, err error) error {
+	// Only the folder that the prefix names: what else is in the store's can
+	// be unreadable, such as lost+found on a disk of its own.
+	dir := path.Clean(prefix[:strings.LastIndexByte(prefix, '/')+1])
+	err := fs.WalkDir(os.DirFS(d.Root), dir, func(name string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -132,11 +177,6 @@ func (d *Dir) List(_ context.Context, prefix string) ([]string, error) {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			return nil
 		}
-		rel, err := filepath.Rel(d.Root, p)
-		if err != nil {
-			return err
-		}
-		name := filepath.ToSlash(rel)
 		if strings.HasPrefix(name, prefix) && CheckName(name) == nil {
 			names = append(names, name)
 		}

@@ -3,6 +3,7 @@ package sesh
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
+	"github.com/bfulton/sesh/internal/transcript"
 	"github.com/bfulton/sesh/internal/vault"
 )
 
@@ -211,6 +213,138 @@ func TestSaveWithVault(t *testing.T) {
 	}
 }
 
+// brokenGet is a store in which what has the prefix can't be read for the
+// moment.
+type brokenGet struct {
+	store.Store
+	prefix string
+}
+
+func (b brokenGet) Get(ctx context.Context, name string) ([]byte, error) {
+	if strings.HasPrefix(name, b.prefix) {
+		return nil, errors.New("connection reset")
+	}
+	return b.Store.Get(ctx, name)
+}
+
+// sync saves a session's conversation alone, in place of what the plugin's
+// hook saved. The working copy in that save stays, as it was then.
+func TestConversationSaveKeepsWorkingCopy(t *testing.T) {
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	src := filepath.Join(tmp, "src")
+	run(t, tmp, "git", "init", "-q", "--bare", "-b", "main", remote)
+	run(t, tmp, "git", "clone", "-q", remote, src)
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v1\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "gone.txt"), []byte("old\n"), 0o644)
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "v1")
+	run(t, src, "git", "push", "-q", "origin", "main")
+	// A GitHub-token-shaped string made at run time, so none sits in the source.
+	fake := "ghp_" + strings.Repeat("aB3dE5gH7j", 4)[:36]
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2 with "+fake+"\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "notes.md"), []byte("untracked notes\n"), 0o644)
+	os.Remove(filepath.Join(src, "gone.txt"))
+
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte(transcriptJSONL), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	key, _ := token.New()
+	v := &vault.Vault{Key: key}
+	ctx := context.Background()
+	o := SaveOptions{Store: st, SessionID: "sess-1", TranscriptPath: tpath, Dir: src, Vault: v}
+	saved, err := Save(ctx, o)
+	if err != nil || saved.Redacted != 1 {
+		t.Fatalf("save: %+v, %v; want one secret redacted", saved, err)
+	}
+
+	// The session ends, which adds to its transcript, and the repo moves on.
+	os.WriteFile(tpath, []byte(transcriptJSONL+`{"type":"user","message":{"role":"user","content":"One last thing."}}`+"\n"), 0o600)
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v3, of another session\n"), 0o644)
+	o.Dir, o.SkipWorktree, o.Last = "", true, &saved.Last
+	for _, unread := range []string{"v1/c/", "v1/s/"} { // the catalog entry, the archive
+		broken := o
+		broken.Store = brokenGet{st, unread}
+		if _, err := Save(ctx, broken); err == nil || !strings.Contains(err.Error(), "connection reset") {
+			t.Errorf("save without reading %s of the last one: %v", unread, err)
+		}
+	}
+	after, err := Save(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Redacted != 1 || after.Entry.Repo != saved.Entry.Repo || after.Entry.Branch != saved.Entry.Branch {
+		t.Errorf("second save: %d redacted, entry %+v; want 1 and the repo and branch of %+v", after.Redacted, after.Entry, saved.Entry)
+	}
+
+	dst := filepath.Join(tmp, "dst")
+	run(t, tmp, "git", "clone", "-q", remote, dst)
+	res, err := Restore(ctx, RestoreOptions{Store: st, Token: after.Token, Dir: dst})
+	if err != nil || res.Worktree != "" {
+		t.Fatalf("working copy not restored: %q, %v", res.Worktree, err)
+	}
+	if !strings.Contains(res.Rendered, "One last thing.") {
+		t.Error("the history is the first save's")
+	}
+	app, _ := os.ReadFile(filepath.Join(dst, "app.txt"))
+	notes, _ := os.ReadFile(filepath.Join(dst, "notes.md"))
+	if !strings.HasPrefix(string(app), "v2 with [REDACTED:") || string(notes) != "untracked notes\n" {
+		t.Errorf("app.txt = %q, notes.md = %q; want the first save's", app, notes)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "gone.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("gone.txt is back: %v", err)
+	}
+}
+
+// A line that a crash cut short, or that isn't JSON at all, costs that line
+// and not the session.
+func TestSaveWithDamagedLines(t *testing.T) {
+	tmp := t.TempDir()
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte("\x00\x00\x00\n"+transcriptJSONL+`{"type":"user","message":{"role":"user","content":7}}
+{"type":"user","message":{"role":"user","content":"The power w`), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	ctx := context.Background()
+	for _, keep := range []bool{false, true} { // with secrets kept, so are the damaged lines
+		saved, err := Save(ctx, SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, SkipWorktree: true,
+			TokenDir: filepath.Join(tmp, "tok"), KeepSecrets: keep})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Restore(ctx, RestoreOptions{Store: st, Token: saved.Token, Dir: tmp, Native: true, Home: tmp})
+		if err != nil || res.NativeErr != "" {
+			t.Fatalf("restore: %v, native %q", err, res.NativeErr)
+		}
+		native, _ := os.ReadFile(res.NativePath)
+		if !strings.Contains(res.Rendered, "garnet4242") || !strings.Contains(string(native), "garnet4242") || strings.Contains(string(native), "The power w") {
+			t.Errorf("rendered:\n%s\nnative:\n%s", res.Rendered, native)
+		}
+	}
+}
+
+// A transcript that lost everything isn't saved over the session's last save.
+func TestSaveRefusesEmptiedTranscript(t *testing.T) {
+	tmp := t.TempDir()
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte(transcriptJSONL), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	ctx := context.Background()
+	o := SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, SkipWorktree: true, TokenDir: filepath.Join(tmp, "tok")}
+	saved, err := Save(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, left := range []string{"", "\n", "\x00\x00\x00\x00"} {
+		os.WriteFile(tpath, []byte(left), 0o600)
+		if _, err := Save(ctx, o); err == nil {
+			t.Errorf("a transcript holding %q was saved", left)
+		}
+	}
+	if a, err := Fetch(ctx, st, saved.Token); err != nil || !strings.Contains(string(a.Transcript), "garnet4242") {
+		t.Errorf("the good save is gone: %v", err)
+	}
+}
+
 // Claude Code moves a session's transcript to another project folder when
 // the session changes folder. It is still one session: one catalog entry,
 // one share token, holding the latest save.
@@ -303,5 +437,94 @@ func TestSessionFilesTravel(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(newSide, "ccr-tip.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("ccr-tip.json was copied: %v", err)
+	}
+}
+
+// Claude Code keeps one folder of notes for a repository, which sessions in
+// its subfolders and linked worktrees use too. It names folders by their path
+// without links.
+func TestMemoryOfRepository(t *testing.T) {
+	src, err := filepath.EvalSymlinks(repo(t)())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := filepath.EvalSymlinks(repo(t)())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(dst, link); err != nil {
+		t.Skip(err)
+	}
+	tree := filepath.Join(t.TempDir(), "tree")
+	run(t, src, "git", "worktree", "add", "-q", "-b", "feat", tree)
+	st := &store.Dir{Root: t.TempDir()}
+	home, home2 := t.TempDir(), t.TempDir()
+	notes := filepath.Join(transcript.ProjectDir(home, src), "memory")
+	os.MkdirAll(notes, 0o700)
+	os.WriteFile(filepath.Join(notes, "MEMORY.md"), []byte("- prefers Go\n"), 0o600)
+	os.MkdirAll(filepath.Join(src, "api"), 0o755)
+	os.MkdirAll(filepath.Join(dst, "api"), 0o755)
+	var o SaveOptions
+	restored := func(what string) {
+		t.Helper()
+		save, err := Save(context.Background(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.Last = &save.Last
+		res, err := Restore(context.Background(), RestoreOptions{Store: st, Token: save.Token, Dir: filepath.Join(link, "api"), Native: true, Home: home2})
+		if err != nil || res.NativeErr != "" {
+			t.Fatal(err, res.NativeErr)
+		}
+		if got, want := filepath.Dir(res.NativePath), transcript.ProjectDir(home2, filepath.Join(dst, "api")); got != want {
+			t.Errorf("%s: restored in %s, want %s", what, got, want)
+		}
+		there := filepath.Join(transcript.ProjectDir(home2, dst), "memory", "MEMORY.md")
+		if b, _ := os.ReadFile(there); string(b) != "- prefers Go\n" {
+			t.Errorf("%s: the notes restored are %q", what, b)
+		}
+		os.Remove(there)
+	}
+	for _, dir := range []string{src, filepath.Join(src, "api"), tree} {
+		tpath := filepath.Join(transcript.ProjectDir(home, dir), "s.jsonl")
+		os.MkdirAll(filepath.Dir(tpath), 0o700)
+		in := func(cwd string) string {
+			return fmt.Sprintf(`{"type":"user","cwd":%q,"message":{"content":"hi"}}`+"\n", cwd)
+		}
+		os.WriteFile(tpath, []byte(in(dir)+in(dst)), 0o600) // Claude changed to another repository
+		o = SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, Dir: dst, TokenDir: t.TempDir()}
+		restored("in " + dir)
+	}
+	run(t, src, "git", "worktree", "remove", tree)
+	o.SkipWorktree = true
+	restored("in a worktree since removed")
+}
+
+// The folders that Claude Code 2.1.358 names in each of these.
+func TestMemoryDir(t *testing.T) {
+	src := repo(t)()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, base, "git", "clone", "-q", src, "main")
+	main := filepath.Join(base, "main")
+	os.MkdirAll(filepath.Join(main, "api"), 0o755)
+	run(t, main, "git", "worktree", "add", "-q", "-b", "feat", filepath.Join(base, "tree"))
+	run(t, main, "git", "-c", "protocol.file.allow=always", "submodule", "-q", "add", src, "vendor")
+	os.MkdirAll(filepath.Join(main, "vendor", "in"), 0o755)
+	run(t, base, "git", "clone", "-q", "--bare", src, "lib.git")
+	run(t, filepath.Join(base, "lib.git"), "git", "worktree", "add", "-q", filepath.Join(base, "bare"), "main")
+	os.MkdirAll(filepath.Join(base, "plain", "sub"), 0o755)
+	for dir, top := range map[string]string{"main": "main", "main/api": "main", "tree": "main", "main/vendor": "main/vendor",
+		"main/vendor/in": "main/vendor", "bare": "lib.git", "plain": "plain", "plain/sub": "plain/sub", "gone": "gone"} {
+		got := memoryDir(transcript.ProjectDir("/h", filepath.Join(base, dir)), filepath.Join(base, dir))
+		if want := filepath.Join(transcript.ProjectDir("/h", filepath.Join(base, top)), "memory"); got != want {
+			t.Errorf("%s: %s, want %s", dir, got, want)
+		}
+	}
+	if got := memoryDir("/h/project", ""); got != filepath.Join("/h/project", "memory") {
+		t.Errorf("without a folder: %s", got)
 	}
 }

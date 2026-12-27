@@ -10,21 +10,48 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 // ProjectDir returns the directory where Claude Code keeps transcripts for
 // sessions started in cwd: ~/.claude/projects/<cwd with every character
-// other than an ASCII letter or digit replaced by ->.
+// other than an ASCII letter or digit replaced by ->. It cuts a name after
+// 200 characters and adds a hash of cwd. Its characters are those of
+// JavaScript, UTF-16 code units.
 func ProjectDir(home, cwd string) string {
-	enc := []byte(cwd)
-	for i, c := range enc {
+	var hash int32
+	var name []byte
+	for _, c := range utf16.Encode([]rune(cwd)) {
+		hash = hash*31 + int32(c)
 		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9') {
-			enc[i] = '-'
+			c = '-'
+		}
+		name = append(name, byte(c))
+	}
+	if len(name) > 200 {
+		name = strconv.AppendInt(append(name[:200], '-'), max(int64(hash), -int64(hash)), 36)
+	}
+	return filepath.Join(home, ".claude", "projects", string(name))
+}
+
+// Folder returns the folder that the session with the transcript at path
+// belongs to, or "" if the transcript doesn't say: the one its project
+// directory is named after. Its messages can have others, since Claude
+// changes folders as it works.
+func Folder(path string, data []byte) string {
+	project := filepath.Base(filepath.Dir(path))
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
+	for sc.Scan() {
+		var r record
+		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Cwd != "" && filepath.Base(ProjectDir("", r.Cwd)) == project {
+			return r.Cwd
 		}
 	}
-	return filepath.Join(home, ".claude", "projects", string(enc))
+	return ""
 }
 
 // boundTypes are metadata records that bind a session to something live:
@@ -46,6 +73,13 @@ var boundTypes = map[string]bool{
 // as the original's Remote Control link.
 var boundSubtypes = map[string]bool{
 	"bridge_status": true,
+}
+
+// boundAttachments are attachments that hold state of the original: the
+// system prompt it was sent, which names the folder of its project memory.
+// Claude Code writes a new one for a session without it.
+var boundAttachments = map[string]bool{
+	"prompt_snapshot": true,
 }
 
 // Native is a copy of a session to write as a new Claude Code session.
@@ -201,14 +235,17 @@ func (n Native) rewrite(data []byte, repoint func([]byte) []byte) ([]byte, error
 			continue
 		}
 		var r map[string]json.RawMessage
-		if err := json.Unmarshal(repoint(line), &r); err != nil {
-			return nil, fmt.Errorf("transcript: %w", err)
+		if json.Unmarshal(repoint(line), &r) != nil {
+			continue // as in Parse
 		}
-		var kind struct{ Type, Subtype, UUID string }
+		var kind struct {
+			Type, Subtype, UUID string
+			Attachment          struct{ Type string }
+		}
 		json.Unmarshal(line, &kind)
 		relink(r, "parentUuid")
 		relink(r, "logicalParentUuid")
-		if boundTypes[kind.Type] || kind.Type == "system" && boundSubtypes[kind.Subtype] {
+		if boundTypes[kind.Type] || kind.Type == "system" && boundSubtypes[kind.Subtype] || kind.Type == "attachment" && boundAttachments[kind.Attachment.Type] {
 			if kind.UUID != "" {
 				p := r["parentUuid"]
 				if p == nil {
@@ -336,6 +373,8 @@ type record struct {
 	Subtype     string `json:"subtype"`
 	UUID        string `json:"uuid"`
 	ParentUUID  string `json:"parentUuid"`
+	// On a compaction's boundary: the last message before it.
+	LogicalParent string `json:"logicalParentUuid"`
 	// On a compaction summary: prompts of the turn it interrupted, which
 	// Claude Code shows after the summary.
 	TurnPrompts []string        `json:"summarizedTurnPromptUuids"`
@@ -356,6 +395,7 @@ type Meta struct {
 	Started  time.Time // first timestamp
 	Updated  time.Time // last timestamp
 	Messages int       // user and assistant messages in the main conversation
+	Records  int       // lines of any kind that could be read
 }
 
 // ReadMeta extracts session metadata from a transcript. Unparseable lines
@@ -370,6 +410,7 @@ func ReadMeta(data []byte) Meta {
 		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
 		}
+		m.Records++
 		switch r.Type {
 		case "custom-title":
 			custom = r.CustomTitle
@@ -387,7 +428,7 @@ func ReadMeta(data []byte) Meta {
 			}
 			m.Updated = ts
 		}
-		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta {
+		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || r.IsSummary {
 			continue
 		}
 		if r.Cwd != "" {
@@ -401,22 +442,25 @@ func ReadMeta(data []byte) Meta {
 			continue
 		}
 		var s string
-		if json.Unmarshal(msg.Content, &s) == nil {
-			if r.Type == "user" && first == "" && !strings.HasPrefix(strings.TrimSpace(s), "<") {
-				first = strings.TrimSpace(s)
-			}
-			m.Messages++
-			continue
-		}
 		var blocks []block
-		if json.Unmarshal(msg.Content, &blocks) != nil {
+		if json.Unmarshal(msg.Content, &s) == nil {
+			blocks = []block{{Type: "text", Text: s}}
+		} else if json.Unmarshal(msg.Content, &blocks) != nil { // as with a picture
 			continue
 		}
+		isMessage := false
 		for _, b := range blocks {
-			if b.Type == "text" {
-				m.Messages++
-				break
+			if b.Type != "text" {
+				continue
 			}
+			isMessage = true
+			s := strings.TrimSpace(b.Text)
+			if r.Type == "user" && first == "" && !strings.HasPrefix(s, "<") && !strings.HasPrefix(s, "[Request interrupted") {
+				first = s
+			}
+		}
+		if isMessage {
+			m.Messages++
 		}
 	}
 	switch {
@@ -461,54 +505,68 @@ type block struct {
 
 // Entry is one rendered element of the conversation.
 type Entry struct {
-	Kind string // "user", "assistant", "tool_call", "tool_result"
+	Kind string // "user", "assistant", "tool_call", "tool_result", "summary"
 	Text string
 }
 
 // Parse extracts the main conversation from a transcript: user and assistant
 // text, tool calls and tool results. Thinking blocks, subagent sidechains,
-// harness-injected meta messages, compaction summaries (the transcript keeps
-// what they summarize) and non-message records are dropped.
+// harness-injected meta messages and non-message records are dropped. So are
+// lines that can't be read, such as one a crash cut short: they are no reason
+// to lose the rest.
+//
+// A compaction summary is dropped too, since the transcript keeps the turns it
+// stands for, unless some are missing: Claude Code rebuilds a cloud session's
+// transcript in a new container from the last compaction on. A record then
+// names a parent that isn't there.
 func Parse(data []byte) ([]Entry, error) {
 	var out []Entry
+	seen := map[string]bool{}
+	missing := false // whether turns are, since the last summary
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
-	line := 0
 	for sc.Scan() {
-		line++
-		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
-			continue
-		}
 		var r record
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil, fmt.Errorf("transcript line %d: %w", line, err)
-		}
-		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || r.IsSummary || len(r.Message) == 0 {
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
+		}
+		for _, parent := range []string{r.ParentUUID, r.LogicalParent} {
+			missing = missing || parent != "" && !seen[parent]
+		}
+		seen[r.UUID] = true
+		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || len(r.Message) == 0 {
+			continue
+		}
+		kind := r.Type
+		if r.IsSummary {
+			if !missing {
+				continue
+			}
+			kind, missing = "summary", false
 		}
 		var m message
-		if err := json.Unmarshal(r.Message, &m); err != nil {
-			return nil, fmt.Errorf("transcript line %d message: %w", line, err)
+		if json.Unmarshal(r.Message, &m) != nil {
+			continue
 		}
 		var s string
 		if json.Unmarshal(m.Content, &s) == nil {
 			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, Entry{Kind: r.Type, Text: s})
+				out = append(out, Entry{Kind: kind, Text: s})
 			}
 			continue
 		}
 		var blocks []block
-		if err := json.Unmarshal(m.Content, &blocks); err != nil {
-			return nil, fmt.Errorf("transcript line %d content: %w", line, err)
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			continue
 		}
 		for _, b := range blocks {
 			switch b.Type {
 			case "text":
 				if t := strings.TrimSpace(b.Text); t != "" {
-					out = append(out, Entry{Kind: r.Type, Text: t})
+					out = append(out, Entry{Kind: kind, Text: t})
 				}
 			case "image":
-				out = append(out, Entry{Kind: r.Type, Text: "[image]"})
+				out = append(out, Entry{Kind: kind, Text: "[image]"})
 			case "tool_use":
 				out = append(out, Entry{Kind: "tool_call", Text: b.Name + " " + compactJSON(b.Input)})
 			case "tool_result":
@@ -615,6 +673,9 @@ func render(head string, entries []Entry, toolLimit, skip int) string {
 			b.WriteString(e.Text)
 		case "assistant":
 			b.WriteString("\n--- assistant\n")
+			b.WriteString(e.Text)
+		case "summary":
+			b.WriteString("\n--- summary of turns that this record doesn't have\n")
 			b.WriteString(e.Text)
 		case "tool_call":
 			b.WriteString("\n--- tool call: ")

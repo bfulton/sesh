@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -58,12 +59,19 @@ func TestPluginFiles(t *testing.T) {
 		t.Error("SKILL.md runs a shell command; its arguments would reach the shell")
 	}
 	var hooks struct {
-		Hooks map[string][]struct{ Matcher string }
+		Hooks map[string][]struct {
+			Matcher string
+			Hooks   []struct{ Args []string }
+		}
 	}
 	data, _ := os.ReadFile(filepath.Join(root, "plugin", "hooks", "hooks.json"))
 	json.Unmarshal(data, &hooks)
-	if exp := hooks.Hooks["UserPromptExpansion"]; len(exp) != 1 || exp[0].Matcher != skillName {
-		t.Errorf("UserPromptExpansion hooks = %+v, want one matching %q", exp, skillName)
+	// Every way a turn ends has its own event.
+	for event, matcher := range map[string]string{"UserPromptExpansion": skillName, "Stop": "", "StopFailure": "", "Interrupt": ""} {
+		h := hooks.Hooks[event]
+		if len(h) != 1 || h[0].Matcher != matcher || len(h[0].Hooks) != 1 || !slices.Equal(h[0].Hooks[0].Args, []string{"hook"}) {
+			t.Errorf("%s hooks = %+v, want sesh hook for matcher %q", event, h, matcher)
+		}
 	}
 }
 
@@ -220,6 +228,17 @@ printf '#!/bin/sh\necho installed\n' >"$GOBIN/sesh" && chmod +x "$GOBIN/sesh"`)
 			out, err := run(append(env, "SESH_VERSION=v8.8.8", "SESH_RELEASES="+release(t, "")), "", "list")
 			if err == nil || !strings.Contains(out, "downloading") || !strings.Contains(out, "go: no network") {
 				t.Errorf("got %q, %v; want both failures reported", out, err)
+			}
+			// /sesh gives both too: the download is the one to put right.
+			out, err = run(append(env, "SESH_VERSION=v8.8.8", "SESH_RELEASES="+release(t, "")), `{"hook_event_name":"UserPromptExpansion"}`, "hook")
+			var resp struct {
+				HookSpecificOutput struct{ AdditionalContext string }
+			}
+			if err != nil || json.Unmarshal([]byte(out), &resp) != nil {
+				t.Fatalf("got %q, %v; want JSON", out, err)
+			}
+			if c := resp.HookSpecificOutput.AdditionalContext; !strings.Contains(c, "404") || !strings.Contains(c, "/v8.8.8 failed; go: no network. Set SESH_BIN") {
+				t.Errorf("/sesh says %q; want both failures", c)
 			}
 		})
 	}

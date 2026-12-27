@@ -3,12 +3,12 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // Remote is a store on a sesh server (see package server). Objects are sent
@@ -25,13 +25,20 @@ type Remote struct {
 	Client *http.Client
 }
 
+// errNoServer is the error for an answer that a sesh server doesn't give, such
+// as the login page of a proxy in front of it.
+var errNoServer = errors.New("no sesh server answers there")
+
 // NewRemote returns a store for the sesh server at raw.
 func NewRemote(raw string) (*Remote, error) {
 	u, err := url.Parse(strings.TrimSuffix(raw, "/"))
 	if err != nil {
 		return nil, err
 	}
-	return &Remote{Base: u, Client: &http.Client{Timeout: 60 * time.Second}}, nil
+	// A sesh server never redirects. Followed, a redirect can turn a PUT into
+	// the GET of some page, which looks like a success.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Remote{Base: u, Client: &http.Client{Transport: transport, CheckRedirect: stay}}, nil
 }
 
 func (r *Remote) do(ctx context.Context, method, path string, q url.Values, body []byte) (*http.Response, error) {
@@ -46,13 +53,18 @@ func (r *Remote) do(ctx context.Context, method, path string, q url.Values, body
 	if err != nil {
 		return nil, err
 	}
-	if r.Token != "" {
+	// Anyone may read an archive. The server of a shared one isn't this vault's,
+	// and doesn't get the token, which would let it write to the vault's own.
+	if r.Token != "" && !(method == http.MethodGet && strings.HasPrefix(path, "/v1/o/v1/s/")) {
 		req.Header.Set("Authorization", "Bearer "+r.Token)
 	}
 	return r.Client.Do(req)
 }
 
 func statusErr(resp *http.Response) error {
+	if to, err := resp.Location(); err == nil {
+		return fmt.Errorf("sesh server: %s to %s://%s: use the address where the server itself answers", resp.Status, to.Scheme, to.Host)
+	}
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	return fmt.Errorf("sesh server: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 }
@@ -66,10 +78,13 @@ func (r *Remote) Put(ctx context.Context, name string, data []byte) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		return statusErr(resp)
+	switch {
+	case resp.StatusCode == http.StatusNoContent:
+		return nil
+	case resp.StatusCode/100 == 2:
+		return errNoServer
 	}
-	return nil
+	return statusErr(resp)
 }
 
 func (r *Remote) Get(ctx context.Context, name string) ([]byte, error) {
@@ -86,6 +101,9 @@ func (r *Remote) Get(ctx context.Context, name string) ([]byte, error) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, statusErr(resp)
+	}
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/html") {
+		return nil, errNoServer
 	}
 	return io.ReadAll(resp.Body)
 }
@@ -108,8 +126,12 @@ func (r *Remote) List(ctx context.Context, prefix string) ([]string, error) {
 	}
 	var names []string
 	for _, n := range strings.Split(strings.TrimSpace(string(body)), "\n") {
-		if n != "" {
+		switch {
+		case n == "":
+		case strings.HasPrefix(n, prefix):
 			names = append(names, n)
+		default:
+			return nil, errNoServer
 		}
 	}
 	return names, nil

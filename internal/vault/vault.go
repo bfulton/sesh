@@ -144,7 +144,7 @@ func (v Vault) List(ctx context.Context, st store.Store) ([]Entry, int, error) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
-			case errors.Is(err, errDecrypt):
+			case errors.Is(err, ErrDecrypt):
 				bad++
 			case err != nil:
 				if firstErr == nil {
@@ -200,7 +200,8 @@ func Handle(entries []Entry, e Entry) string {
 	return short
 }
 
-var errDecrypt = errors.New("catalog entry can't be decrypted")
+// ErrDecrypt is the error for a damaged catalog entry.
+var ErrDecrypt = errors.New("catalog entry can't be decrypted")
 
 // seal encrypts with AES-256-GCM, binding the ciphertext to its object name
 // so an entry can't be swapped for another session's.
@@ -223,11 +224,11 @@ func (v Vault) open(name string, sealed []byte) (*Entry, error) {
 	}
 	n := gcm.NonceSize()
 	if len(sealed) < n+gcm.Overhead() {
-		return nil, errDecrypt
+		return nil, ErrDecrypt
 	}
 	plain, err := gcm.Open(nil, sealed[:n], sealed[n:], []byte(name))
 	if err != nil {
-		return nil, errDecrypt
+		return nil, ErrDecrypt
 	}
 	var e Entry
 	if err := json.Unmarshal(plain, &e); err != nil {

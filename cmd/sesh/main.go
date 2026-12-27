@@ -28,9 +28,9 @@ Set up:
                                 ... with storage in S3: makes the bucket if
                                 needed, and an IAM user for the vault alone
   sesh init -store URL [VAULT]  ... with storage you already have
-  sesh env                      print the variables for a cloud environment
-  sesh key                      print your vault key
-  sesh status                   show the vault, storage and last hook run
+  sesh env [VAULT]              print the variables for a cloud environment
+  sesh key [VAULT]              print your vault key
+  sesh status [VAULT]           show the vault, storage and last hook run
   sesh version                  print this binary's version
 
 Keep:
@@ -52,7 +52,7 @@ Run a server:
   sesh serve [-addr :8080] [-dir path]   storage that only ever sees ciphertext
 
 In Claude Code, the plugin saves each session after every turn, and
-/sesh <command> runs these commands from any session.
+/sesh runs status, list, search, save and restore from any session.
 
 Storage is a URL: file:///path, s3://bucket/prefix, or https://your-sesh-server.
 Each vault's settings are in ~/.sesh/VAULT; the vault is SESH_VAULT, else
@@ -62,9 +62,9 @@ override them.`
 // subcommands maps each subcommand to its function.
 var subcommands = map[string]func([]string) error{
 	"init":    cmdInit,
-	"key":     cmdKey,
-	"env":     cmdEnv,
-	"status":  cmdStatus,
+	"key":     forVault("key", cmdKey),
+	"env":     forVault("env", cmdEnv),
+	"status":  forVault("status", cmdStatus),
 	"save":    cmdSave,
 	"restore": cmdRestore,
 	"sync":    cmdSync,
@@ -102,11 +102,11 @@ func main() {
 	if !ok {
 		usage()
 	}
-	if err := checkVaultName(vaultName()); err != nil {
-		fmt.Fprintln(os.Stderr, "sesh: SESH_VAULT:", err)
-		os.Exit(1)
+	err := checkVault()
+	if err == nil || os.Args[1] == "hook" { // cmdHook checks it itself, so that /sesh can say what is wrong
+		err = run(os.Args[2:])
 	}
-	if err := run(os.Args[2:]); err != nil {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "sesh:", err)
 		os.Exit(1)
 	}

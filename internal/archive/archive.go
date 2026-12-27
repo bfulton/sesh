@@ -29,12 +29,16 @@ type Manifest struct {
 	Session string    `json:"session"` // source session id
 	SavedAt time.Time `json:"saved_at"`
 
-	Repo    string   `json:"repo,omitempty"`    // remote URL of the source repo
-	Branch  string   `json:"branch,omitempty"`  // source branch
-	Base    string   `json:"base,omitempty"`    // commit the patches apply to
-	Patches []string `json:"patches,omitempty"` // changed paths, each with worktree/patches/<path>.patch
-	Deleted []string `json:"deleted,omitempty"` // paths removed relative to Base
-	Memory  []string `json:"memory,omitempty"`  // files in the session's project memory folder, each at memory/<path>
+	// The names below are for reading: JSON can't hold one that isn't UTF-8,
+	// so Open goes by the names of the files inside the archive.
+
+	Repo    string   `json:"repo,omitempty"`     // remote URL of the source repo
+	Branch  string   `json:"branch,omitempty"`   // source branch
+	Base    string   `json:"base,omitempty"`     // commit the patches apply to
+	Patches []string `json:"patches,omitempty"`  // changed paths, each with worktree/patches/<path>.patch
+	Deleted []string `json:"deleted,omitempty"`  // paths removed relative to Base
+	LeftOut []string `json:"left_out,omitempty"` // changed files too large for the save, and repositories inside this one; folders end in /
+	Memory  []string `json:"memory,omitempty"`   // files in the session's project memory folder, each at memory/<path>
 
 	// SessionDir is the folder beside the source transcript where Claude Code
 	// keeps the session's large tool outputs and subagent transcripts, which
@@ -92,6 +96,14 @@ func Seal(a *Archive, key []byte) ([]byte, error) {
 	return gcm.Seal(nonce, nonce, plain, nil), nil
 }
 
+// ErrDamaged is Open's error for a blob that isn't a whole archive sealed
+// with the key.
+var ErrDamaged = errors.New("archive can't be opened")
+
+// ErrUnreadable is Open's error for an archive that is whole, but not in the
+// format this version of sesh knows.
+var ErrUnreadable = errors.New("archive can't be read")
+
 // Open decrypts and unpacks a blob produced by Seal.
 func Open(blob, key []byte) (*Archive, error) {
 	gcm, err := newGCM(key)
@@ -99,14 +111,18 @@ func Open(blob, key []byte) (*Archive, error) {
 		return nil, err
 	}
 	if len(blob) < gcm.NonceSize()+gcm.Overhead() {
-		return nil, errors.New("archive is too short")
+		return nil, fmt.Errorf("%w: it is too short", ErrDamaged)
 	}
 	n := gcm.NonceSize()
 	plain, err := gcm.Open(nil, blob[:n], blob[n:], nil)
 	if err != nil {
-		return nil, errors.New("archive can't be decrypted: wrong token or corrupted data")
+		return nil, fmt.Errorf("%w: wrong token or corrupted data", ErrDamaged)
 	}
-	return unpack(plain)
+	a, err := unpack(plain)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnreadable, err)
+	}
+	return a, nil
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -220,26 +236,14 @@ func unpack(plain []byte) (*Archive, error) {
 		return nil, fmt.Errorf("archive format version %d is not supported", a.Manifest.Sesh)
 	}
 	a.Transcript = files[TranscriptName]
-	for _, p := range a.Manifest.Patches {
-		data, ok := files[PatchName(p)]
-		if !ok {
-			return nil, fmt.Errorf("archive is missing the patch for %q", p)
+	for name, data := range files {
+		if p, ok := strings.CutPrefix(name, patchDir); ok {
+			a.Patches[strings.TrimSuffix(p, ".patch")] = data
+		} else if p, ok := strings.CutPrefix(name, memoryDir); ok {
+			a.Memory[p] = data
+		} else if p, ok := strings.CutPrefix(name, filesDir); ok {
+			a.Files[p] = data
 		}
-		a.Patches[p] = data
-	}
-	for _, p := range a.Manifest.Memory {
-		data, ok := files[memoryDir+p]
-		if !ok {
-			return nil, fmt.Errorf("archive is missing memory file %q", p)
-		}
-		a.Memory[p] = data
-	}
-	for _, p := range a.Manifest.Files {
-		data, ok := files[filesDir+p]
-		if !ok {
-			return nil, fmt.Errorf("archive is missing session file %q", p)
-		}
-		a.Files[p] = data
 	}
 	return a, nil
 }

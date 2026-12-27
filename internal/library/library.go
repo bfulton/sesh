@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -44,7 +45,7 @@ type Library struct {
 	Entries  []vault.Entry // most recently active first
 	sessions map[string]*cached
 	index    *Index
-	Skipped  int // catalog entries that couldn't be read
+	Skipped  int // sessions in the catalog that couldn't be read
 }
 
 // Open loads the library from cacheDir. With pull, it first brings the
@@ -128,6 +129,10 @@ func (l *Library) pull(ctx context.Context, st store.Store, dir string, entries 
 			}
 			mu.Lock()
 			defer mu.Unlock()
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, archive.ErrDamaged) || errors.Is(err, archive.ErrUnreadable) {
+				l.Skipped++ // deleted, cut short by a crash, or from a newer sesh; the others are still there
+				return
+			}
 			if err != nil {
 				if firstErr == nil {
 					firstErr = fmt.Errorf("session %s: %w", e.ID(), err)
@@ -210,15 +215,36 @@ func writeCached(dir string, c *cached) error {
 	if err != nil {
 		return err
 	}
-	p := cachePath(dir, c.Entry.ID())
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p); err != nil {
+	if err := replaceFile(cachePath(dir, c.Entry.ID()), data); err != nil {
 		return err
 	}
 	return newVersion(dir)
+}
+
+// replaceFile writes a file in one step. Its temporary file is its own,
+// because a pull writes sessions concurrently, and another sesh may be
+// writing the same one.
+func replaceFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+		// Windows doesn't replace a file that another write or read has open.
+		for wait := time.Millisecond; err != nil && runtime.GOOS == "windows" && wait < time.Second; wait *= 2 {
+			time.Sleep(wait)
+			err = os.Rename(tmp.Name(), path)
+		}
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // versionFile holds a random value that changes whenever a session is
@@ -240,22 +266,7 @@ func newVersion(dir string) error {
 	if _, err := rand.Read(b[:]); err != nil {
 		return err
 	}
-	// A temporary file of its own: a pull writes sessions concurrently.
-	tmp, err := os.CreateTemp(dir, ".version-*")
-	if err != nil {
-		return err
-	}
-	_, err = tmp.WriteString(hex.EncodeToString(b[:]))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), filepath.Join(dir, versionFile))
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
-	}
-	return err
+	return replaceFile(filepath.Join(dir, versionFile), []byte(hex.EncodeToString(b[:])))
 }
 
 func (l *Library) buildIndex() {

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -55,6 +57,10 @@ func TestServer(t *testing.T) {
 	if err != nil || !bytes.Equal(got, []byte("sealed archive v2")) {
 		t.Errorf("anonymous archive read: %q %v", got, err)
 	}
+	// A cache on the way would go on giving the one before the last save.
+	if resp, err := http.Get(ts.URL + "/v1/o/" + archive); err != nil || resp.Header.Get("Cache-Control") != "no-store" {
+		t.Errorf("an answer that can be cached: %v", err)
+	}
 
 	// Catalogs are private to their owner, and their existence isn't revealed.
 	if err := alice.Put(ctx, entry, []byte("sealed entry")); err != nil {
@@ -79,7 +85,51 @@ func TestServer(t *testing.T) {
 	if _, err := alice.List(ctx, "v1/s/"); err == nil {
 		t.Error("listing archives was allowed")
 	}
+	// A made-up vault, whose id is how another's starts, shows nothing of it.
+	if err := bob.Put(ctx, "v1/c/1/"+strings.Repeat("3", 32), []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := bob.List(ctx, "v1/c/1"); err == nil {
+		t.Errorf("a list of every vault that starts with 1: %v", names)
+	}
 	if _, err := alice.Get(ctx, "v1/s/"+strings.Repeat("f", 32)); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("missing archive: %v", err)
+	}
+}
+
+// The mark that sesh init writes makes the vault its bearer's, so that a
+// catalog copied into the server's folder shows before the first save.
+func TestServerMark(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	ctx := context.Background()
+	alice := client(t, ts.URL, strings.Repeat("a", 64))
+	bob := client(t, ts.URL, strings.Repeat("b", 64))
+	vault := strings.Repeat("1", 32)
+	mark, entry := "v1/check/"+vault, "v1/c/"+vault+"/"+strings.Repeat("2", 32)
+	if err := (&store.Dir{Root: filepath.Join(dir, "objects")}).Put(ctx, entry, []byte("sealed entry")); err != nil {
+		t.Fatal(err)
+	}
+	if err := alice.Put(ctx, mark, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := alice.Get(ctx, mark); err != nil || len(got) != 0 {
+		t.Errorf("the mark is %q, %v", got, err)
+	}
+	if names, err := alice.List(ctx, "v1/c/"+vault+"/"); err != nil || !reflect.DeepEqual(names, []string{entry}) {
+		t.Errorf("the copied catalog: %v, %v", names, err)
+	}
+	if _, err := bob.Get(ctx, mark); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("another client read the mark: %v", err)
+	}
+	for _, name := range []string{mark, entry} {
+		if err := bob.Put(ctx, name, []byte("x")); err == nil {
+			t.Errorf("another client wrote %s", name)
+		}
 	}
 }

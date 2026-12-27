@@ -5,12 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bfulton/sesh/internal/library"
+	"github.com/bfulton/sesh/internal/server"
 	"github.com/bfulton/sesh/internal/sesh"
 	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
@@ -175,5 +179,133 @@ func TestMCPSeesEveryRestore(t *testing.T) {
 		if lib, err := srv.library(ctx); err != nil || len(lib.Find(id)) != 1 {
 			t.Fatalf("restore %d not visible: %v", i, err)
 		}
+	}
+}
+
+// While the store can't be reached, the server answers from this device's
+// copy, sessions restored here included, and asks the store at most once a
+// minute: each time can take a minute or more.
+func TestMCPStoreDown(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	objects, err := server.New(filepath.Join(home, "server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var down bool
+	var asked int
+	var answered time.Time
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !down {
+			objects.ServeHTTP(w, r)
+			return
+		}
+		asked++
+		time.Sleep(20 * time.Millisecond)
+		answered = time.Now()
+		http.Error(w, "down", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	t.Setenv("SESH_HOME", home)
+	key, _ := token.New()
+	t.Setenv("SESH_KEY", key.String())
+	t.Setenv("SESH_STORE", srv.URL)
+	st, err := openStore(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := &vault.Vault{Key: key}
+	save := func(id string, v *vault.Vault) token.Token {
+		tp := filepath.Join(home, id+".jsonl")
+		write(t, tp, `{"type":"user","message":{"role":"user","content":"Session `+id+`."}}`+"\n")
+		saved, err := sesh.Save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: tp, SkipWorktree: true, Vault: v, TokenDir: filepath.Join(home, "tokens")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved.Token
+	}
+	save("mine", v)
+	mcp := &mcpServer{}
+	if lib, err := mcp.library(ctx); err != nil || len(lib.Entries) != 1 {
+		t.Fatalf("library: %v", err)
+	}
+	theirs := save("theirs", nil)
+	a, err := sesh.Fetch(ctx, st, theirs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := library.Remember(cacheDir(), v, theirs, a); err != nil {
+		t.Fatal(err)
+	}
+
+	down = true
+	mcp.pulled = time.Now().Add(-time.Hour)
+	for range 3 {
+		lib, err := mcp.library(ctx)
+		if err != nil || mcp.pullErr == nil || len(lib.Entries) != 2 || len(lib.Find("theirs")) != 1 {
+			t.Fatalf("with the store down: %v, %v, %+v", err, mcp.pullErr, lib)
+		}
+	}
+	if asked != 1 {
+		t.Errorf("three calls asked the store %d times", asked)
+	}
+	var out strings.Builder
+	in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`
+	if err := mcp.serve(strings.NewReader(in), &out); err != nil || !strings.Contains(out.String(), "the store couldn't be reached") {
+		t.Errorf("list_sessions doesn't say that the store is down: %v\n%s", err, &out)
+	}
+	// A server that starts while the store is down counts the minute from the
+	// end of its attempt.
+	fresh := &mcpServer{}
+	if lib, err := fresh.library(ctx); err != nil || len(lib.Entries) != 2 {
+		t.Fatalf("a new server with the store down: %v", err)
+	}
+	if fresh.pulled.Before(answered) {
+		t.Error("the minute counts from before the store failed to answer")
+	}
+
+	down = false
+	mcp.pulled = time.Now().Add(-time.Hour)
+	if _, err := mcp.library(ctx); err != nil || mcp.pullErr != nil {
+		t.Errorf("with the store back: %v, %v", err, mcp.pullErr)
+	}
+}
+
+// A session restored from someone else's storage, which SESH_STORE names for
+// that command alone, joins the library of the vault's own storage: list,
+// show and the MCP server find it.
+func TestRestoreFromOtherStorageJoinsLibrary(t *testing.T) {
+	home := setupHome(t)
+	t.Setenv("HOME", home)
+	mustInit(t)
+	theirs := &store.Dir{Root: filepath.Join(home, "theirs")}
+	tp := filepath.Join(home, "s.jsonl")
+	write(t, tp, `{"type":"user","message":{"role":"user","content":"Someone else's walrus."}}`+"\n")
+	saved, err := sesh.Save(t.Context(), sesh.SaveOptions{Store: theirs, SessionID: "theirs-1", TranscriptPath: tp, SkipWorktree: true, TokenDir: filepath.Join(home, "their-tokens")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcp := &mcpServer{}
+	if lib, err := mcp.library(t.Context()); err != nil || len(lib.Entries) != 0 {
+		t.Fatalf("library before the restore: %v", err)
+	}
+	t.Setenv("SESH_STORE", store.FileURL(theirs.Root))
+	if _, _, err := runCmd(t, "restore", "-dir", t.TempDir(), saved.Token.String()); err != nil {
+		t.Fatal(err)
+	}
+	look := func(where string) {
+		t.Helper()
+		if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "walrus") {
+			t.Errorf("list %s: %v\n%s", where, err, out)
+		}
+		if out, _, err := runCmd(t, "show", "theirs-1"); err != nil || !strings.Contains(out, "walrus") {
+			t.Errorf("show %s: %v\n%s", where, err, out)
+		}
+	}
+	look("with the other storage")
+	t.Setenv("SESH_STORE", "")
+	look("with the vault's own")
+	if lib, err := mcp.library(t.Context()); err != nil || len(lib.Find("theirs-1")) != 1 {
+		t.Errorf("the MCP server doesn't see the restored session: %v", err)
 	}
 }

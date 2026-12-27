@@ -35,7 +35,7 @@ type Index struct {
 
 // kindWeight favors what people said over tool output, which is long and
 // repetitive and would otherwise dominate rankings.
-var kindWeight = map[string]float64{"user": 1.3, "assistant": 1.0, "tool_call": 0.6, "tool_result": 0.5}
+var kindWeight = map[string]float64{"user": 1.3, "assistant": 1.0, "summary": 1.0, "tool_call": 0.6, "tool_result": 0.5}
 
 // NewIndex indexes docs.
 func NewIndex(docs []Doc) *Index {

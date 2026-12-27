@@ -90,15 +90,34 @@ func (p *Pass) Skip(w string) bool {
 // Clean implements Windows.
 func (p *Pass) Clean(w string) { p.cache.addClean(hash('t', w)) }
 
-// Text redacts a text file. Files that aren't UTF-8 are left as they are.
+// Text redacts a text file. A binary one is left as it is, but text can have
+// zero bytes too, such as a log that was emptied while a program wrote to it.
 func (p *Pass) Text(name string, data []byte) ([]byte, error) {
 	if !utf8.Valid(data) {
-		return data, nil
+		if bytes.Contains(data, []byte{0}) {
+			return data, nil
+		}
+		return bytewise(name, data, p.Text)
 	}
 	return p.cached(name, hash('T', string(data)), data, func() ([]byte, int, error) {
 		out, n, err := p.r.redact(p.ctx, "", string(data), p)
 		return []byte(out), n, err
 	})
+}
+
+// bytewise redacts text in another encoding than UTF-8, such as Latin-1, with
+// f, as text with a character for each byte: the secrets in it are ASCII.
+func bytewise(name string, data []byte, f func(string, []byte) ([]byte, error)) ([]byte, error) {
+	text := make([]rune, len(data))
+	for i, b := range data {
+		text[i] = rune(b)
+	}
+	red, err := f(name, []byte(string(text)))
+	out := make([]byte, 0, len(data))
+	for _, r := range string(red) {
+		out = append(out, byte(r))
+	}
+	return out, err
 }
 
 // cached returns the cache's redacted copy of data, whose hash is h, if it
@@ -297,8 +316,11 @@ func (p *Pass) walk(v any, key string, n *int) (any, error) {
 // the base commit, which a restore needs anyway, and redacting them would
 // stop the patch from applying. Binary patches are left as they are.
 func (p *Pass) Patch(name string, data []byte) ([]byte, error) {
-	if bytes.Contains(data, []byte("\nGIT binary patch\n")) || !utf8.Valid(data) {
+	if bytes.Contains(data, []byte("\nGIT binary patch\n")) {
 		return data, nil
+	}
+	if !utf8.Valid(data) {
+		return bytewise(name, data, p.Patch)
 	}
 	return p.cached(name, hash('P', string(data)), data, func() ([]byte, int, error) {
 		return p.patch(name, data)

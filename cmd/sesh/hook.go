@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/bfulton/sesh/internal/redact"
 	"github.com/bfulton/sesh/internal/sesh"
+	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/transcript"
 )
 
@@ -32,6 +34,9 @@ type hookInput struct {
 //	Stop                 saves the session after each turn, detached so the
 //	                     turn ends at once, and hands Claude a restored
 //	                     history waiting for it
+//	StopFailure          the same after a turn an API error ended,
+//	Interrupt            or the user did; Claude Code ignores their output,
+//	                     so a waiting history goes on waiting
 //	UserPromptExpansion  runs a /sesh command and hands Claude its output
 //
 // Every run records what it did in ~/.sesh/hook-status.json.
@@ -43,6 +48,9 @@ func cmdHook(in io.Reader, out io.Writer) error {
 	if err := json.NewDecoder(in).Decode(&ev); err != nil {
 		return fmt.Errorf("reading hook event: %w", err)
 	}
+	if err := checkVault(); err != nil && ev.Event != "UserPromptExpansion" {
+		return err
+	}
 	switch ev.Event {
 	case "Stop", "SessionEnd":
 		if history, ok := takePending(ev.SessionID); ok && ev.Event == "Stop" {
@@ -50,6 +58,7 @@ func cmdHook(in io.Reader, out io.Writer) error {
 				return err
 			}
 		}
+	case "StopFailure", "Interrupt":
 	case "UserPromptExpansion":
 		if ev.CommandName != skillName {
 			return nil
@@ -76,13 +85,20 @@ func cmdHook(in io.Reader, out io.Writer) error {
 			return nil
 		}
 	}
-	os.MkdirAll(seshHome(), 0o700)
-	if unlock, err := lockFile(filepath.Join(seshHome(), "hook.lock")); err == nil {
-		defer unlock()
+	if ev.Event == "StopFailure" || ev.Event == "Interrupt" {
+		time.Sleep(lastWrites)
 	}
-	recordHook(ev, hookKeep(ev))
+	ctx, unlock := lockSaves(context.Background())
+	defer unlock()
+	recordHook(ev, hookKeep(ctx, ev))
 	return nil
 }
+
+// lastWrites is how long a hook gives Claude Code to write the end of a turn
+// that was cut short, such as the reply up to there: with Claude Code
+// 2.1.358 it came up to 0.1 s after the hook started. A turn that ends
+// normally is written before its hook starts.
+var lastWrites = time.Second
 
 // hookContextLimit is the most hook context, in characters, that Claude Code
 // hands the model as is. Past about 10,000 the model gets only a short
@@ -102,6 +118,10 @@ const skillName = "sesh:sesh"
 // within the 180 s Claude Code gives its hook.
 const skillScanBudget = 2 * time.Minute
 
+// skillTime is how long a /sesh command may take. Claude Code gives its hook
+// 180 s, and then passes on nothing it printed. Tests lower it.
+var skillTime = 170 * time.Second
+
 // hookSkill runs the /sesh command in ev and returns its name and output,
 // errors included. The command arrives as the hook's command_args, data
 // rather than a shell command line, so nothing typed or pasted after /sesh
@@ -111,6 +131,33 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	cmd, rest := "status", ""
 	if f := strings.Fields(ev.CommandArgs); len(f) > 0 {
 		cmd, rest = f[0], strings.Join(f[1:], " ")
+	}
+	done := make(chan string, 1)
+	go func() { done <- runSkill(ev, cmd, rest) }()
+	select {
+	case output = <-done:
+		return cmd, output
+	case <-time.After(skillTime):
+	}
+	output = fmt.Sprintf("sesh: /sesh %s isn't done after %s, and Claude Code waits no longer", cmd, skillTime)
+	if cmd == "save" {
+		output += ". The plugin saves the session in the background when this turn ends; /sesh status shows how that went"
+	}
+	return cmd, output + "\n"
+}
+
+// runSkill returns what the /sesh command cmd prints, with the argument rest.
+func runSkill(ev hookInput, cmd, rest string) string {
+	if err := checkVault(); err != nil {
+		return fmt.Sprintf("sesh: %v\n", err)
+	}
+	// An argument can mean another session or vault than these act on.
+	if rest != "" && (cmd == "save" || cmd == "status" || cmd == "list") {
+		msg := fmt.Sprintf("sesh: /sesh %s takes no argument %q", cmd, rest)
+		if cmd == "save" {
+			msg += ": it saves this session. To save another one, run sesh save -session ID in a terminal"
+		}
+		return msg + "\n"
 	}
 	var b strings.Builder
 	var err error
@@ -145,7 +192,7 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	if err != nil {
 		fmt.Fprintln(&b, "sesh:", err)
 	}
-	return cmd, b.String()
+	return b.String()
 }
 
 // hookRestore restores a session into a cloud session in two steps. Hook
@@ -153,11 +200,17 @@ func hookSkill(ev hookInput) (cmd, output string) {
 // Stop hook's stopReason does at any size but shows nothing in the Claude
 // app. So the restore turn gets the end of the history, for the model to
 // say where the session stopped, and the Stop hook that ends the turn
-// appends the whole history, for every turn after.
+// appends the whole history, for every turn after. A session that goes on in
+// a new container has its own history already, and lacks only the work it
+// hadn't committed.
 func hookRestore(w io.Writer, ev hookInput, target string) error {
 	res, readable, err := restoreRun(target, ev.Cwd, budget())
 	if err != nil {
 		return err
+	}
+	if res.Manifest.Session == ev.SessionID {
+		fmt.Fprintln(w, "This is the session itself, so sesh didn't add its history again; "+worktreeSummary(res))
+		return nil
 	}
 	full := res.Rendered
 	if readable {
@@ -220,7 +273,7 @@ func takePending(sessionID string) (string, bool) {
 const hookScanBudget = 3 * time.Minute
 
 // hookKeep saves the session after a turn, if a vault and store are set up.
-func hookKeep(ev hookInput) string {
+func hookKeep(ctx context.Context, ev hookInput) string {
 	v, err := loadVault()
 	if err != nil {
 		return "error: " + err.Error()
@@ -228,16 +281,12 @@ func hookKeep(ev hookInput) string {
 	if v == nil || storeURL() == "" {
 		return "not configured (no vault key or store); nothing saved"
 	}
-	st, err := openStore()
-	if err != nil {
-		return "error: " + err.Error()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// The next turn's save waits for this one.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	res, err := sesh.Save(ctx, sesh.SaveOptions{
-		Store: st, SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
-		Vault: v, Host: hostLabel(),
-		KeepSecrets: keepSecrets(), ScanCache: scanCache(ev.SessionID), ScanBudget: hookScanBudget,
+	res, err := save(ctx, statePath(), sesh.SaveOptions{
+		SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
+		Vault: v, ScanBudget: hookScanBudget,
 	})
 	var inc *redact.Incomplete
 	if errors.As(err, &inc) {
@@ -246,7 +295,6 @@ func hookKeep(ev hookInput) string {
 	if err != nil {
 		return "error: " + err.Error()
 	}
-	markSynced(ev.TranscriptPath)
 	return saveSummary(res)
 }
 
@@ -258,14 +306,14 @@ func statusText() string {
 	case err != nil:
 		fmt.Fprintf(&b, "vault: error: %v\n", err)
 	case v == nil:
-		fmt.Fprintf(&b, "vault: %s, no key (run sesh init, or set SESH_KEY)\n", vaultName())
+		fmt.Fprintf(&b, "vault: %s, no key (run sesh init%s, or set SESH_KEY)\n", vaultName(), vaultArg())
 	default:
 		fmt.Fprintf(&b, "vault: %s, %s…\n", vaultName(), v.ID()[:8])
 	}
 	if u := storeURL(); u != "" {
-		fmt.Fprintf(&b, "store: %s\n", redactURL(u))
+		fmt.Fprintf(&b, "store: %s\n", store.Redact(u))
 	} else {
-		b.WriteString("store: none (run sesh init, or set SESH_STORE)\n")
+		fmt.Fprintf(&b, "store: none (run sesh init%s, or set SESH_STORE)\n", vaultArg())
 	}
 	if keepSecrets() {
 		b.WriteString("redaction: off (redact=off)\n")
@@ -275,14 +323,17 @@ func statusText() string {
 	if data, err := os.ReadFile(filepath.Join(seshHome(), "hook-status.json")); err == nil {
 		fmt.Fprintf(&b, "last hook run: %s\n", strings.TrimSpace(string(data)))
 	}
-	return b.String()
-}
-
-func redactURL(u string) string {
-	if i := strings.Index(u, "@"); i >= 0 && strings.Contains(u[:i], "://") {
-		return u[:strings.Index(u, "://")+3] + "…" + u[i:]
+	var failed []string
+	for id, s := range loadState(statePath()) {
+		if _, err := os.Stat(s.Path); s.Failed != "" && err == nil {
+			failed = append(failed, fmt.Sprintf("  %s  %s\n", id[:min(8, len(id))], s.Failed))
+		}
 	}
-	return u
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		b.WriteString("sessions whose last save failed, which sesh sync saves:\n" + strings.Join(failed, ""))
+	}
+	return b.String()
 }
 
 // recordHook writes the latest hook run to ~/.sesh/hook-status.json, so a
@@ -293,6 +344,7 @@ func recordHook(ev hookInput, result string) {
 		"event":   ev.Event,
 		"session": ev.SessionID,
 		"host":    hostLabel(),
+		"vault":   vaultName(),
 		"result":  result,
 	}
 	data, _ := json.Marshal(rec)
