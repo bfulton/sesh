@@ -63,6 +63,31 @@ func TestSnippet(t *testing.T) {
 	}
 }
 
+// The summary that a transcript begins with, in place of the turns before it,
+// is found like a message.
+func TestSearchFindsSummary(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	key, _ := token.New()
+	v := &vault.Vault{Key: key}
+	p := filepath.Join(tmp, "s.jsonl")
+	os.WriteFile(p, []byte(`{"type":"system","subtype":"compact_boundary","uuid":"b","logicalParentUuid":"gone"}
+{"type":"user","uuid":"s","parentUuid":"b","isCompactSummary":true,"message":{"role":"user","content":"We chose a walrus for the logo."}}
+{"type":"user","uuid":"u","parentUuid":"s","message":{"role":"user","content":"Go on"}}
+`), 0o600)
+	if _, err := sesh.Save(ctx, sesh.SaveOptions{Store: st, SessionID: "s", TranscriptPath: p, SkipWorktree: true, Vault: v}); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hits := lib.Search("walrus", 5); len(hits) != 1 || hits[0].Kind != "summary" || hits[0].Score <= 0 || hits[0].Entry.Title != "Go on" {
+		t.Errorf("hits = %+v", hits)
+	}
+}
+
 func TestLibraryPullAndSearch(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()

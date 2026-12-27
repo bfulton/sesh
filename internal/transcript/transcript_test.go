@@ -277,6 +277,54 @@ func TestReadResumable(t *testing.T) {
 	}
 }
 
+// A compaction's summary stands for the turns before it where they are missing,
+// as in the transcript that Claude Code rebuilds in a new container.
+func TestSummaryOfMissingTurns(t *testing.T) {
+	said := func(uuid, parent, text string) string {
+		return `{"type":"user","uuid":"` + uuid + `","parentUuid":"` + parent + `","message":{"role":"user","content":"` + text + `"}}` + "\n"
+	}
+	compacted := func(n, last string) string {
+		return `{"type":"system","subtype":"compact_boundary","uuid":"b` + n + `","parentUuid":null,"logicalParentUuid":"` + last + `"}
+{"type":"user","uuid":"s` + n + `","parentUuid":"b` + n + `","isCompactSummary":true,"message":{"role":"user","content":"Summary ` + n + `"}}
+`
+	}
+	first := `{"type":"mode","mode":"default"}` + "\n" + said("u1", "", "one") + said("u2", "u1", "two")
+	second := compacted("1", "u2") + said("u3", "s1", "three") + said("u4", "u3", "four")
+	third := compacted("2", "u4") + said("u5", "s2", "five")
+	for _, c := range []struct{ name, in, want, title string }{
+		{"whole", first + second + third, "one two three four five", "one"},
+		{"from the first compaction on", second + third, "summary: Summary 1, three four five", "three"},
+		{"from the last one on", third, "summary: Summary 2, five", "five"},
+		{"with the end of the turn before it", said("u4", "u3", "four") + third, "four, summary: Summary 2, five", "four"},
+		{"without the turns between two saves", first + third, "one two, summary: Summary 2, five", "one"},
+		{"with a turn missing", first + strings.Replace(second, `"uuid":"u3"`, `"uuid":"x"`, 1) + third, "one two three four, summary: Summary 2, five", "one"},
+	} {
+		entries, err := Parse([]byte(c.in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got strings.Builder
+		for _, e := range entries {
+			if e.Kind == "summary" {
+				got.WriteString(", summary: " + e.Text + ",")
+			} else {
+				got.WriteString(" " + e.Text)
+			}
+		}
+		if g := strings.Trim(got.String(), ", "); g != c.want {
+			t.Errorf("%s: %s, want %s", c.name, g, c.want)
+		}
+		m := ReadMeta([]byte(c.in))
+		if n := strings.Count(c.in, `"type":"user"`) - strings.Count(c.in, "isCompactSummary"); m.Title != c.title || m.Messages != n {
+			t.Errorf("%s: title %q and %d messages, want %q and %d", c.name, m.Title, m.Messages, c.title, n)
+		}
+	}
+	entries, _ := Parse([]byte(third))
+	if r := Render(entries, "", "", 10000); !strings.Contains(r, "\n--- summary of turns that this record doesn't have\nSummary 2\n\n--- user\nfive\n") {
+		t.Errorf("rendered as:\n%s", r)
+	}
+}
+
 // Issue #2: a copy must not carry the original's live bindings, and leaving
 // out a message must not break the chain claude --resume follows.
 func TestWriteNativeDropsBindings(t *testing.T) {

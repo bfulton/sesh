@@ -459,6 +459,8 @@ func kindLabel(kind string) string {
 		return "tool call"
 	case "tool_result":
 		return "tool result"
+	case "summary":
+		return "summary of missing turns"
 	}
 	return kind
 }

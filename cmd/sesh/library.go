@@ -153,7 +153,7 @@ func formatEntry(lib *library.Library, e vault.Entry) string {
 }
 
 func formatHit(lib *library.Library, h library.Hit) string {
-	label := map[string]string{"user": "you", "assistant": "agent", "tool_call": "tool", "tool_result": "output"}[h.Kind]
+	label := map[string]string{"user": "you", "assistant": "agent", "tool_call": "tool", "tool_result": "output", "summary": "summary"}[h.Kind]
 	if h.Seq < 0 {
 		label = "title"
 	}

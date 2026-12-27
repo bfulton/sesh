@@ -336,6 +336,8 @@ type record struct {
 	Subtype     string `json:"subtype"`
 	UUID        string `json:"uuid"`
 	ParentUUID  string `json:"parentUuid"`
+	// On a compaction's boundary: the last message before it.
+	LogicalParent string `json:"logicalParentUuid"`
 	// On a compaction summary: prompts of the turn it interrupted, which
 	// Claude Code shows after the summary.
 	TurnPrompts []string        `json:"summarizedTurnPromptUuids"`
@@ -389,7 +391,7 @@ func ReadMeta(data []byte) Meta {
 			}
 			m.Updated = ts
 		}
-		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta {
+		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || r.IsSummary {
 			continue
 		}
 		if r.Cwd != "" {
@@ -463,18 +465,24 @@ type block struct {
 
 // Entry is one rendered element of the conversation.
 type Entry struct {
-	Kind string // "user", "assistant", "tool_call", "tool_result"
+	Kind string // "user", "assistant", "tool_call", "tool_result", "summary"
 	Text string
 }
 
 // Parse extracts the main conversation from a transcript: user and assistant
 // text, tool calls and tool results. Thinking blocks, subagent sidechains,
-// harness-injected meta messages, compaction summaries (the transcript keeps
-// what they summarize) and non-message records are dropped. So are lines
-// that can't be read, such as one a crash cut short: they are no reason to
-// lose the rest.
+// harness-injected meta messages and non-message records are dropped. So are
+// lines that can't be read, such as one a crash cut short: they are no reason
+// to lose the rest.
+//
+// A compaction summary is dropped too, since the transcript keeps the turns it
+// stands for, unless some are missing: Claude Code rebuilds a cloud session's
+// transcript in a new container from the last compaction on. A record then
+// names a parent that isn't there.
 func Parse(data []byte) ([]Entry, error) {
 	var out []Entry
+	seen := map[string]bool{}
+	missing := false // whether turns are, since the last summary
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
 	for sc.Scan() {
@@ -482,8 +490,19 @@ func Parse(data []byte) ([]Entry, error) {
 		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
 		}
-		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || r.IsSummary || len(r.Message) == 0 {
+		for _, parent := range []string{r.ParentUUID, r.LogicalParent} {
+			missing = missing || parent != "" && !seen[parent]
+		}
+		seen[r.UUID] = true
+		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || len(r.Message) == 0 {
 			continue
+		}
+		kind := r.Type
+		if r.IsSummary {
+			if !missing {
+				continue
+			}
+			kind, missing = "summary", false
 		}
 		var m message
 		if json.Unmarshal(r.Message, &m) != nil {
@@ -492,7 +511,7 @@ func Parse(data []byte) ([]Entry, error) {
 		var s string
 		if json.Unmarshal(m.Content, &s) == nil {
 			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, Entry{Kind: r.Type, Text: s})
+				out = append(out, Entry{Kind: kind, Text: s})
 			}
 			continue
 		}
@@ -504,10 +523,10 @@ func Parse(data []byte) ([]Entry, error) {
 			switch b.Type {
 			case "text":
 				if t := strings.TrimSpace(b.Text); t != "" {
-					out = append(out, Entry{Kind: r.Type, Text: t})
+					out = append(out, Entry{Kind: kind, Text: t})
 				}
 			case "image":
-				out = append(out, Entry{Kind: r.Type, Text: "[image]"})
+				out = append(out, Entry{Kind: kind, Text: "[image]"})
 			case "tool_use":
 				out = append(out, Entry{Kind: "tool_call", Text: b.Name + " " + compactJSON(b.Input)})
 			case "tool_result":
@@ -614,6 +633,9 @@ func render(head string, entries []Entry, toolLimit, skip int) string {
 			b.WriteString(e.Text)
 		case "assistant":
 			b.WriteString("\n--- assistant\n")
+			b.WriteString(e.Text)
+		case "summary":
+			b.WriteString("\n--- summary of turns that this record doesn't have\n")
 			b.WriteString(e.Text)
 		case "tool_call":
 			b.WriteString("\n--- tool call: ")
