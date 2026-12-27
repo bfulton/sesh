@@ -10,8 +10,9 @@ import (
 	"time"
 )
 
-// standstill is how long a connection may stand still. One that isn't in use
-// goes before that, after 90 s. Tests lower it.
+// standstill is how long a connection may stand still, or twice that once it
+// has sent a lot. One that isn't in use goes before that, after 90 s. Tests
+// lower it.
 var standstill = 2 * time.Minute
 
 var transport = newTransport()
@@ -48,7 +49,8 @@ type moving struct {
 	net.Conn
 	limit time.Duration
 	timer *time.Timer
-	stood atomic.Bool // it did
+	stood atomic.Bool  // it did
+	sent  atomic.Int64 // bytes
 }
 
 func (c *moving) Read(p []byte) (int, error) {
@@ -59,13 +61,20 @@ func (c *moving) Read(p []byte) (int, error) {
 // Write gets a large body in small parts, from net/http as from crypto/tls.
 func (c *moving) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
+	c.sent.Add(int64(n))
 	return n, c.moved(err)
 }
 
 func (c *moving) moved(err error) error {
 	if err != nil && c.stood.Load() {
-		return fmt.Errorf("the connection stood still for %s: %w", c.limit, os.ErrDeadlineExceeded)
+		return fmt.Errorf("the connection stood still: %w", os.ErrDeadlineExceeded)
 	}
-	c.timer.Reset(c.limit)
+	limit := c.limit
+	if c.sent.Load() > 1<<20 {
+		// The system, and a proxy on this computer, take in megabytes at once,
+		// and can need minutes to pass them on.
+		limit *= 2
+	}
+	c.timer.Reset(limit)
 	return err
 }

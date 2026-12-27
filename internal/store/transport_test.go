@@ -31,6 +31,10 @@ func TestStandstill(t *testing.T) {
 				if strings.HasSuffix(r.URL.Path, "/still") {
 					next = func() { <-done }
 				}
+				if strings.HasSuffix(r.URL.Path, "/late") {
+					io.Copy(io.Discard, r.Body)
+					time.Sleep(limit * 3 / 2)
+				}
 				if r.Method == http.MethodPut {
 					for n := int64(1); n > 0; next() {
 						n, _ = io.CopyN(io.Discard, r.Body, part)
@@ -58,6 +62,10 @@ func TestStandstill(t *testing.T) {
 
 			if err := r.Put(ctx, "v1/s/slow", data); err != nil {
 				t.Errorf("a slow upload: %v", err)
+			}
+			// As behind a proxy that has taken it all in, and is still sending it.
+			if err := r.Put(ctx, "v1/s/late", data); err != nil {
+				t.Errorf("an upload that arrives later: %v", err)
 			}
 			time.Sleep(limit * 3 / 2) // between requests it can stand still
 			if got, err := r.Get(ctx, "v1/s/slow"); err != nil || len(got) != len(data) {
