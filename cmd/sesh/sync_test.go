@@ -146,6 +146,9 @@ func TestSyncAfterStorageLostSessions(t *testing.T) {
 	if n, err := syncOnce(t.Context(), true, true); n != 0 || err == nil || !strings.Contains(err.Error(), "whether the storage still has every session") {
 		t.Errorf("with a storage that can't be listed: %d saved, %v", n, err)
 	}
+	if n, err := syncOnce(t.Context(), true, false); n != 0 || err != nil {
+		t.Errorf("listed the storage without need: %d saved, %v", n, err)
+	}
 	os.Remove(catalog)
 	os.Rename(catalog+"-away", catalog)
 
