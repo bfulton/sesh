@@ -65,7 +65,7 @@ To keep separate vaults, such as one for work, name them: `sesh init -aws my-buc
 
 ## Use sesh
 
-With the plugin, each session is saved after every turn, with the uncommitted changes in its repo. To save the conversations it missed, such as those from before you installed it, run `sesh sync`; on a computer without the plugin, `sesh watch` keeps syncing. Both save every session on the computer, whichever project it's from, to one vault.
+With the plugin, each session is saved after every turn, with the changes in its repo that aren't committed or pushed. To save the conversations it missed, such as those from before you installed it, run `sesh sync`; on a computer without the plugin, `sesh watch` keeps syncing. Both save every session on the computer, whichever project it's from, to one vault.
 
 To continue a session in a terminal:
 
@@ -75,7 +75,7 @@ To continue a session in a terminal:
    sesh restore SESSION
    ```
 
-   `SESSION` is a session id, a phrase from its title, or a share token. Sesh restores the session's uncommitted work on a new branch and prints a `claude --resume` command. The work comes back only in a clone of its repository that has, or can fetch, the commit it is based on, so push a new project at least once.
+   `SESSION` is a session id, a phrase from its title, or a share token. Sesh restores the work that you hadn't committed or pushed, on a new branch, and prints a `claude --resume` command. The work comes back only in a clone of its repository that has, or can fetch, the pushed commit it is based on, so push a new project at least once.
 
 2. Run the printed command. The session continues with its real turns.
 
@@ -89,7 +89,7 @@ For every command, see [the reference](docs/reference.md#commands).
 
 Every session has a **share token**. In the session, `/sesh save` prints it; for an earlier session on this computer, `sesh save -session ID` does, with the whole id, which `sesh show` prints. Anyone with the token and access to your storage can restore that session, but no other. With a sesh server, they need no access of their own, only its address: `SESH_STORE=https://HOST sesh restore TOKEN`.
 
-Treat the token like a password for that session. It opens the conversation, the uncommitted changes, and the notes Claude keeps on the project in its memory folder, which other sessions wrote too. It goes on opening the session as you continue it, and you can't take it back.
+Treat the token like a password for that session. It opens the conversation, the changes that weren't committed or pushed, and the notes Claude keeps on the project in its memory folder, which other sessions wrote too. It goes on opening the session as you continue it, and you can't take it back.
 
 Before saving, sesh replaces the secrets it recognizes, such as API keys, tokens and private keys, with placeholders; see [Secrets](docs/reference.md#secrets). It can't recognize every secret.
 

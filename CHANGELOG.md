@@ -61,6 +61,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   GO-2026-5932, in a package sesh doesn't use. govulncheck now finds none.
 - The error for a storage URL that can't be parsed no longer shows the URL,
   which can hold a password.
+- Secrets are also replaced in changed files that `.gitattributes` calls
+  binary though they are text, in text that isn't UTF-8, and whatever git is
+  set to: with some settings, such as `diff.noprefix`, sesh missed them.
+- Restoring a session from someone else's sesh server no longer sends that
+  server the token that gives access to your own vault.
+- A sesh server no longer tells anyone who asks which vaults it has and how
+  many sessions are in each. It showed neither keys nor contents.
 
 ### Fixed
 
@@ -69,7 +76,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   transcript only from the last compaction on, so the next turn's save dropped
   everything before that from your vault, with the uncommitted work and the
   large tool outputs. `sesh sync` did the same with an older copy of a session,
-  on another computer or from a backup. What only the last save has now stays.
+  on another computer or from a backup. What only the last save has now stays,
+  uncommitted work until there are changes or a commit here.
+- What you committed in a cloud session and didn't push is saved too. sesh took
+  the last commit in such a clone for a pushed one, so neither that commit nor
+  the changes on top of it could be restored anywhere else.
+- Uncommitted work can be restored whatever git is set to. With settings such
+  as `diff.noprefix`, `diff.external` or `color.ui`, it was saved in a form
+  that can't be.
+- Files that Git LFS keeps are saved with their content, not only its pointer.
+- If the changed files come to more than 64 MB, the largest are left out, and
+  the save names them. A single huge file kept the whole session from being
+  saved to a sesh server.
+- Saving no longer adds to the repository's `.git`, where every turn left a
+  copy of each changed file.
+- Uncommitted work in which a file and a folder swapped places can be restored,
+  and a changed file whose name isn't UTF-8 no longer makes `list` and `search`
+  fail for the whole vault.
+- Tool outputs that Claude Code's clean-up deletes, after 30 days, stay in the
+  save of a session that is still in use.
+- Claude's notes on a project, which Claude Code keeps for a whole repository,
+  are saved from sessions in its subfolders and worktrees too, and restored to
+  where Claude Code reads them.
+- In a folder with accents or a very long path, or one reached through a link,
+  `claude --continue` finds a restored session.
 - `sesh sync` and `sesh watch` no longer erase the uncommitted work that the
   plugin saved with a session. They save the conversation, and keep the
   working copy of the session's last save.
@@ -83,7 +113,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - In a cloud session, `/sesh restore` of the session itself brings back its
   uncommitted work, and no longer loads its history a second time.
 - After a change of storage, `sesh sync` saves every session to the new one.
-  It skipped those it had saved to the old one.
+  It skipped those it had saved to the old one. It also saves again what the
+  storage has lost.
+- Something else that answers for a sesh server, such as a login page or a
+  redirect, no longer counts as a save.
+- A save to a sesh server no longer fails after 60 seconds, which a long
+  session can need on a slow connection.
+- A folder as storage can be a symbolic link; `list`, `search` and `restore`
+  found nothing there. If the folder is gone, such as when its disk isn't
+  mounted, sesh says so instead of starting an empty one.
 - `sesh sync` saves what was added to a session while the plugin was saving
   it. It took that for saved.
 - A damaged line in a transcript, such as one cut short by a crash, no longer
@@ -105,6 +143,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   and `sesh save` takes turns with the plugin and `sesh sync`.
 - When the plugin can't install sesh, `/sesh` also says why the download
   failed. It said only that Go isn't installed.
+- `/sesh save` refuses an argument. It ignored the name of another session, and
+  showed the share token of the one it ran in.
 - On Windows, a folder works as storage, which is what `sesh init` sets up by
   default.
 
