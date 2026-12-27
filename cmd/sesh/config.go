@@ -29,11 +29,11 @@ import (
 //	                  settings are an s3 store's credentials and region
 //	<vault>/key       the vault key
 //	<vault>/tokens/   share tokens for sessions saved without a vault
-//	<vault>/cache/    decrypted sessions and the search index (this device only)
+//	<vault>/cache/    per store, decrypted sessions (this device only)
+//	<vault>/state/    per store, each session's last save, for sync
 //	<vault>/scanned/  per session, hashes of content already scanned for
 //	                  secrets, and redacted copies of what held secrets
-//	<vault>/state.json what sync has already saved
-//	hook-status.json, hook.lock, pending/  the plugin's hook, for every vault
+//	hook-status.json, save.lock, pending/  the plugin's hook, for every vault
 //
 // The vault is SESH_VAULT, else "default". SESH_STORE, SESH_KEY, SESH_REDACT
 // and the SESH_AWS_ variables override its files, which is how cloud
@@ -260,7 +260,45 @@ func openStore(ctx context.Context) (store.Store, error) {
 
 func tokenDir() string { return filepath.Join(vaultDir(), "tokens") }
 
-func cacheDir() string { return filepath.Join(vaultDir(), "cache") }
+func cacheDir() string { return filepath.Join(vaultDir(), "cache", storeID()) }
+
+// storeID names the vault's place in the current store. What this device
+// remembers of a store is kept by it, so that after a change of store or key
+// sync saves every session there, and lists show only what is there.
+func storeID() string {
+	id := ""
+	if v, _ := loadVault(); v != nil {
+		id = v.ID()
+	}
+	sum := sha256.Sum256([]byte(storeURL() + "\n" + setting("aws_endpoint_url_s3") + "\n" + id))
+	return hex.EncodeToString(sum[:8])
+}
+
+// writePrivate replaces a file at once, readable only by its owner, so that
+// neither a crash nor another process writing it leaves a broken one.
+func writePrivate(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
+}
 
 // keepSecrets reports whether saves keep secrets as they are, instead of
 // replacing them with placeholders: SESH_REDACT=off, or redact=off in the

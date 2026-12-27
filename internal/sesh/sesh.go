@@ -33,7 +33,7 @@ type SaveOptions struct {
 	SessionID      string // source session id
 	TranscriptPath string // source transcript file
 	Dir            string // working directory; its git repo, if any, is captured
-	SkipWorktree   bool   // save the conversation only, e.g. for a session that isn't live
+	SkipWorktree   bool   // save the conversation only, keeping the last save's working copy, e.g. for a session that isn't live
 
 	// With a vault, the share token derives from the vault key and the
 	// session is added to the vault's catalog. Without one, a random token
@@ -76,6 +76,11 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		return nil, err
 	}
 	meta := transcript.ReadMeta(data)
+	if meta.Records == 0 {
+		// A crash or a full disk can empty a transcript. The session's last
+		// save, which this one would replace, is all there is of it then.
+		return nil, errors.New("the transcript has nothing to save: no line of it can be read")
+	}
 	var tok token.Token
 	if o.Vault != nil {
 		if o.SessionID == "" {
@@ -110,6 +115,9 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		}
 	}
 	if o.SkipWorktree {
+		if err := keepWorktree(ctx, a, o.Store, tok); err != nil {
+			return nil, err
+		}
 		res.Worktree = "not captured for this save"
 	} else if c, err := worktree.Take(o.Dir); err != nil {
 		res.Worktree = err.Error()
@@ -148,6 +156,28 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		res.Entry = &e
 	}
 	return res, nil
+}
+
+// keepWorktree gives a the working copy of the session's last save, if it
+// has one: a is saved in its place.
+func keepWorktree(ctx context.Context, a *archive.Archive, st store.Store, tok token.Token) error {
+	last, err := Fetch(ctx, st, tok)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading the session's last save, to keep its working copy: %w", err)
+	}
+	m := last.Manifest
+	a.Manifest.Repo, a.Manifest.Branch, a.Manifest.Base, a.Manifest.Deleted = m.Repo, m.Branch, m.Base, m.Deleted
+	a.Patches = last.Patches
+	a.Manifest.Redacted = map[string]int{}
+	for path := range a.Patches {
+		if n := m.Redacted[archive.PatchName(path)]; n > 0 {
+			a.Manifest.Redacted[archive.PatchName(path)] = n
+		}
+	}
+	return nil
 }
 
 // redactArchive replaces the secrets in everything a save carries.
@@ -191,8 +221,12 @@ func redactArchive(ctx context.Context, a *archive.Archive, o SaveOptions) error
 	if err := p.Finish(); err != nil {
 		return err
 	}
-	if len(p.Redacted) > 0 {
-		a.Manifest.Redacted = p.Redacted
+	// Added to what a kept working copy had replaced before.
+	for name, n := range p.Redacted {
+		if a.Manifest.Redacted == nil {
+			a.Manifest.Redacted = map[string]int{}
+		}
+		a.Manifest.Redacted[name] += n
 	}
 	return nil
 }

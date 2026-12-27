@@ -12,6 +12,7 @@ import (
 	"github.com/bfulton/sesh/internal/sesh"
 	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
+	"github.com/bfulton/sesh/internal/transcript"
 	"github.com/bfulton/sesh/internal/vault"
 )
 
@@ -281,5 +282,27 @@ func TestRememberKeepsVaultSessions(t *testing.T) {
 	Remember(older, v, forged.Token, a)
 	if lib, err := Open(ctx, nil, v, older, false); err != nil || len(lib.SearchMessages("forged", 5)) != 0 {
 		t.Errorf("an older-format cache entry was replaced by the forged archive (%v)", err)
+	}
+}
+
+// Two sesh processes, such as the MCP server and sesh search, can write the
+// same session to the cache at once.
+func TestWriteCachedConcurrently(t *testing.T) {
+	dir := t.TempDir()
+	c := &cached{Format: cacheFormat, Entry: vault.Entry{Session: "s"}, Entries: []transcript.Entry{{Kind: "user", Text: strings.Repeat("x", 1<<16)}}}
+	errs := make(chan error)
+	for range 32 {
+		go func() { errs <- writeCached(dir, c) }()
+	}
+	for range 32 {
+		if err := <-errs; err != nil {
+			t.Error(err)
+		}
+	}
+	if got, err := loadCache(dir); err != nil || len(got) != 1 {
+		t.Errorf("cache after concurrent writes: %d sessions, %v", len(got), err)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".tmp-*")); len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
 	}
 }

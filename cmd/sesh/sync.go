@@ -12,18 +12,24 @@ import (
 	"time"
 
 	"github.com/bfulton/sesh/internal/sesh"
+	"github.com/bfulton/sesh/internal/store"
+	"github.com/bfulton/sesh/internal/vault"
 )
 
-// syncState remembers each transcript's size and modification time when it
-// was last saved, so sync only uploads sessions that changed.
-type syncState map[string]fileStamp
+// syncState is what this device knows of its sessions' last saves in the
+// current store, by session id, so that sync uploads only what changed.
+type syncState map[string]sessionState
 
-type fileStamp struct {
-	Size    int64 `json:"size"`
-	ModTime int64 `json:"mtime_ns"`
+// sessionState describes a session's transcript when it was last saved, or
+// when saving it last failed.
+type sessionState struct {
+	Path    string `json:"path"`
+	Size    int64  `json:"size"`
+	ModTime int64  `json:"mtime_ns"`
+	Failed  string `json:"failed,omitempty"` // when and why the save failed
 }
 
-func statePath() string { return filepath.Join(vaultDir(), "state.json") }
+func statePath() string { return filepath.Join(vaultDir(), "state", storeID()+".json") }
 
 func loadState() syncState {
 	st := syncState{}
@@ -33,36 +39,45 @@ func loadState() syncState {
 	return st
 }
 
-func (s syncState) save() error {
-	data, err := json.MarshalIndent(s, "", " ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(vaultDir(), 0o700); err != nil {
-		return err
-	}
-	tmp := statePath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, statePath())
-}
-
-func stamp(path string) (fileStamp, bool) {
+// stamp describes a transcript as it is now.
+func stamp(path string) (sessionState, bool) {
 	fi, err := os.Stat(path)
 	if err != nil {
-		return fileStamp{}, false
+		return sessionState{}, false
 	}
-	return fileStamp{Size: fi.Size(), ModTime: fi.ModTime().UnixNano()}, true
+	return sessionState{Path: path, Size: fi.Size(), ModTime: fi.ModTime().UnixNano()}, true
 }
 
-// markSynced records a transcript as saved in its current state.
-func markSynced(path string) {
-	if s, ok := stamp(path); ok {
-		st := loadState()
-		st[path] = s
-		st.save()
+// transcriptID is the session id a transcript's file is named by.
+func transcriptID(path string) string { return strings.TrimSuffix(filepath.Base(path), ".jsonl") }
+
+// noteSave records how the save of a transcript went. s describes the
+// transcript as it was before the save read it, so that what was added to
+// it meanwhile counts as a change.
+func noteSave(s sessionState, saveErr error) {
+	if saveErr != nil {
+		s.Failed = now().UTC().Format(time.RFC3339) + "  " + saveErr.Error()
 	}
+	st := loadState()
+	st[transcriptID(s.Path)] = s
+	data, err := json.MarshalIndent(st, "", " ")
+	if err == nil {
+		err = writePrivate(statePath(), data)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sesh: the next sync will save the session again:", err)
+	}
+}
+
+// lockSaves waits for the other saves of the plugin's hook and of sync on
+// this device, and returns the function that lets the next one run.
+func lockSaves() (unlock func()) {
+	os.MkdirAll(seshHome(), 0o700)
+	unlock, err := lockFile(filepath.Join(seshHome(), "save.lock"))
+	if err != nil {
+		return func() {}
+	}
+	return unlock
 }
 
 // localTranscripts lists every Claude Code session transcript on this
@@ -81,7 +96,7 @@ func localTranscripts() ([]string, error) {
 		if !ok {
 			continue
 		}
-		id := strings.TrimSuffix(filepath.Base(p), ".jsonl")
+		id := transcriptID(p)
 		if cur, seen := newest[id]; !seen || s.ModTime > mtime[cur] {
 			newest[id] = p
 		}
@@ -108,7 +123,8 @@ func cmdSync(args []string) error {
 
 // syncOnce saves every local session whose transcript changed. Only the
 // conversation is saved: a session's working copy belongs to the moment it
-// ran, so it is captured by the Stop hook while the session is live.
+// ran, so it is captured by the plugin's hook while the session is live, and
+// stays as it was in what sync saves.
 func syncOnce(ctx context.Context, quiet bool) (int, error) {
 	v, err := requireVault()
 	if err != nil {
@@ -126,37 +142,44 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 	saved := 0
 	var failures []string
 	for _, p := range paths {
-		cur, ok := stamp(p)
-		if !ok || state[p] == cur {
+		id := transcriptID(p)
+		if cur, ok := stamp(p); !ok || cur.Size == 0 || cur == state[id] {
 			continue
 		}
-		sid := strings.TrimSuffix(filepath.Base(p), ".jsonl")
-		res, err := sesh.Save(ctx, sesh.SaveOptions{
-			Store: st, SessionID: sid, TranscriptPath: p, SkipWorktree: true,
-			Vault: v, Host: hostLabel(),
-			KeepSecrets: keepSecrets(), ScanCache: scanCache(sid),
-		})
+		res, err := syncSession(ctx, st, v, p)
 		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", sid, err))
+			failures = append(failures, fmt.Sprintf("%s: %v", id, err))
 			continue
 		}
-		state[p] = cur
+		if res == nil {
+			continue
+		}
 		saved++
 		if !quiet {
-			title := ""
-			if res.Entry != nil {
-				title = res.Entry.Title
-			}
-			fmt.Printf("saved %s  %s\n", sid[:min(8, len(sid))], title)
+			fmt.Printf("saved %s  %s\n", id[:min(8, len(id))], res.Entry.Title)
 		}
-	}
-	if err := state.save(); err != nil {
-		return saved, err
 	}
 	if len(failures) > 0 {
 		return saved, fmt.Errorf("%d sessions failed:\n  %s", len(failures), strings.Join(failures, "\n  "))
 	}
 	return saved, nil
+}
+
+// syncSession saves the conversation of the session in path, unless the
+// plugin's hook saved it while this waited its turn. It holds the lock
+// because it writes back the working copy of the session's last save, which
+// a save of the hook in between would have replaced.
+func syncSession(ctx context.Context, st store.Store, v *vault.Vault, path string) (*sesh.SaveResult, error) {
+	defer lockSaves()()
+	id := transcriptID(path)
+	cur, ok := stamp(path)
+	if !ok || cur == loadState()[id] {
+		return nil, nil
+	}
+	// The hook's saves wait for this one, so it may not hang.
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	defer cancel()
+	return save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: path, SkipWorktree: true, Vault: v})
 }
 
 func cmdWatch(args []string) error {

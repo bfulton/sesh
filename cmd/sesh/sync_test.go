@@ -1,12 +1,37 @@
 package main
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/bfulton/sesh/internal/token"
 )
+
+// syncHome sets up a home with a vault and a store, and returns the home and
+// a function that writes a session's transcript.
+func syncHome(t *testing.T) (home string, write func(id, text string) (path string)) {
+	home = t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SESH_HOME", filepath.Join(home, ".sesh"))
+	key, _ := token.New()
+	t.Setenv("SESH_KEY", key.String())
+	t.Setenv("SESH_STORE", "file://"+filepath.Join(home, "store"))
+	claudeEnv(t, false, false)
+	return home, func(id, text string) string {
+		p := filepath.Join(home, ".claude", "projects", "-repo", id+".jsonl")
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		os.WriteFile(p, []byte(fmt.Sprintf(`{"type":"user","message":{"role":"user","content":%q}}`+"\n", text)), 0o600)
+		return p
+	}
+}
 
 // When one session id has transcripts in two project folders, sync takes
 // the most recently modified: the session's current home.
@@ -31,5 +56,153 @@ func TestLocalTranscriptsOnePerSession(t *testing.T) {
 	want := []string{moved, other} // sorted: "-repo-worktree/" < "-repo/"
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("localTranscripts = %v, want %v", got, want)
+	}
+}
+
+// What was saved to one store isn't in another: sync saves every session
+// there, and lists show only what a store has.
+func TestSyncToAnotherStore(t *testing.T) {
+	home, write := syncHome(t)
+	write("aaaaaaaa-1", "First question")
+	sync := func(want string) {
+		t.Helper()
+		if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, want+" sessions saved\n") {
+			t.Errorf("sync: %q, %v; want %s saved", out, err, want)
+		}
+	}
+	sync("1")
+	sync("0")
+	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "First question") {
+		t.Fatalf("list: %q, %v", out, err)
+	}
+	first := os.Getenv("SESH_STORE")
+	t.Setenv("SESH_STORE", "file://"+filepath.Join(home, "other"))
+	if out, _, err := runCmd(t, "list"); err != nil || strings.Contains(out, "First question") {
+		t.Errorf("list of an empty store: %q, %v", out, err)
+	}
+	sync("1")
+	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "First question") {
+		t.Errorf("list after sync: %q, %v", out, err)
+	}
+	// Going back uploads nothing again.
+	t.Setenv("SESH_STORE", first)
+	sync("0")
+	// Another key makes another vault, also in the same store.
+	key, _ := token.New()
+	t.Setenv("SESH_KEY", key.String())
+	sync("1")
+}
+
+// sync and the plugin's hook take turns. sync leaves a session the hook
+// saved meanwhile alone.
+func TestSyncWaitsForHook(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file locks")
+	}
+	_, write := syncHome(t)
+	p := write("aaaaaaaa-1", "Question")
+	unlock := lockSaves()
+	done := make(chan int)
+	go func() {
+		n, err := syncOnce(context.Background(), true)
+		if err != nil {
+			t.Error(err)
+		}
+		done <- n
+	}()
+	select {
+	case <-done:
+		t.Error("sync saved during the hook's save")
+		return
+	case <-time.After(300 * time.Millisecond):
+	}
+	s, _ := stamp(p)
+	noteSave(s, nil)
+	unlock()
+	if n := <-done; n != 0 {
+		t.Errorf("sync saved %d sessions the hook had just saved", n)
+	}
+}
+
+// A session whose last save failed shows in sesh status, also after another
+// session's save went well, until a save of it does.
+func TestFailedSaveShowsInStatus(t *testing.T) {
+	home, write := syncHome(t)
+	t.Setenv("SESH_HOOK_DETACHED", "1") // save in this process, not a detached copy
+	hook := func(id string) {
+		t.Helper()
+		ev := fmt.Sprintf(`{"hook_event_name":"Stop","session_id":%q,"transcript_path":%q,"cwd":%q}`,
+			id, filepath.Join(home, ".claude", "projects", "-repo", id+".jsonl"), home)
+		if err := cmdHook(strings.NewReader(ev), &strings.Builder{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("aaaaaaaa-1", "Unlucky")
+	write("bbbbbbbb-2", "Lucky")
+	store := filepath.Join(home, "store")
+	os.WriteFile(store, nil, 0o600) // in the way of the store's folder
+	hook("aaaaaaaa-1")
+	os.Remove(store)
+	hook("bbbbbbbb-2")
+	out, _, err := runCmd(t, "status")
+	if err != nil || !strings.Contains(out, "sesh saved 1 messages") || !strings.Contains(out, "\n  aaaaaaaa  ") || strings.Contains(out, "\n  bbbbbbbb  ") {
+		t.Errorf("status after a failed save: %v\n%s", err, out)
+	}
+	if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, "\nsesh: 1 sessions saved\n") {
+		t.Errorf("sync: %q, %v; want the one that failed saved", out, err)
+	}
+	if out, _, err := runCmd(t, "status"); err != nil || strings.Contains(out, "aaaaaaaa  ") {
+		t.Errorf("status after sync: %v\n%s", err, out)
+	}
+}
+
+// Every way a turn ends saves it: also when an API error or the user cut it
+// short, where Claude Code runs other hooks than Stop. Those discard their
+// output, so a restored history goes on waiting for the next Stop.
+func TestHookSavesHoweverTheTurnEnds(t *testing.T) {
+	home, write := syncHome(t)
+	t.Setenv("SESH_HOOK_DETACHED", "1") // save in this process, not a detached copy
+	repo := filepath.Join(home, "repo")
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	os.MkdirAll(repo, 0o700)
+	git("init", "-q")
+	git("commit", "-q", "--allow-empty", "-m", "start")
+	tp := write("aaaaaaaa-1", "Write the notes")
+	if err := putPending("aaaaaaaa-1", "the restored history"); err != nil {
+		t.Fatal(err)
+	}
+	for i, event := range []string{"StopFailure", "Interrupt", "Stop"} {
+		os.WriteFile(filepath.Join(repo, fmt.Sprintf("notes%d.md", i)), []byte("notes\n"), 0o600)
+		ev := fmt.Sprintf(`{"hook_event_name":%q,"session_id":"aaaaaaaa-1","transcript_path":%q,"cwd":%q}`, event, tp, repo)
+		var out strings.Builder
+		if err := cmdHook(strings.NewReader(ev), &out); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(out.String(), "the restored history"); got != (event == "Stop") {
+			t.Errorf("%s: printed %q", event, out.String())
+		}
+		status, _, _ := runCmd(t, "status")
+		if want := fmt.Sprintf(", %d changed", i+1); !strings.Contains(status, want) || !strings.Contains(status, `"vault":"default"`) {
+			t.Errorf("%s: want %q and the vault in\n%s", event, want, status)
+		}
+	}
+	// What was added since is saved by sync, and what the hook saved of the
+	// working copy stays.
+	write("aaaaaaaa-1", "Write the notes, then stop")
+	if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, "\nsesh: 1 sessions saved\n") {
+		t.Errorf("sync: %q, %v", out, err)
+	}
+	git("stash", "-u", "-q")
+	if _, stderr, err := runCmd(t, "restore", "-dir", repo, "aaaaaaaa"); err != nil || !strings.Contains(stderr, "(3 changed, 0 deleted files)") {
+		t.Errorf("restore: %v\n%s", err, stderr)
+	}
+	if notes, _ := os.ReadFile(filepath.Join(repo, "notes2.md")); string(notes) != "notes\n" {
+		t.Errorf("restored notes: %q", notes)
 	}
 }

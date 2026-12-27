@@ -210,15 +210,31 @@ func writeCached(dir string, c *cached) error {
 	if err != nil {
 		return err
 	}
-	p := cachePath(dir, c.Entry.ID())
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p); err != nil {
+	if err := replaceFile(cachePath(dir, c.Entry.ID()), data); err != nil {
 		return err
 	}
 	return newVersion(dir)
+}
+
+// replaceFile writes a file in one step. Its temporary file is its own,
+// because a pull writes sessions concurrently, and another sesh may be
+// writing the same one.
+func replaceFile(path string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	_, err = tmp.Write(data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp.Name(), path)
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+	}
+	return err
 }
 
 // versionFile holds a random value that changes whenever a session is
@@ -240,22 +256,7 @@ func newVersion(dir string) error {
 	if _, err := rand.Read(b[:]); err != nil {
 		return err
 	}
-	// A temporary file of its own: a pull writes sessions concurrently.
-	tmp, err := os.CreateTemp(dir, ".version-*")
-	if err != nil {
-		return err
-	}
-	_, err = tmp.WriteString(hex.EncodeToString(b[:]))
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Rename(tmp.Name(), filepath.Join(dir, versionFile))
-	}
-	if err != nil {
-		os.Remove(tmp.Name())
-	}
-	return err
+	return replaceFile(filepath.Join(dir, versionFile), []byte(hex.EncodeToString(b[:])))
 }
 
 func (l *Library) buildIndex() {

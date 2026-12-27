@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -32,6 +33,9 @@ type hookInput struct {
 //	Stop                 saves the session after each turn, detached so the
 //	                     turn ends at once, and hands Claude a restored
 //	                     history waiting for it
+//	StopFailure          the same after a turn an API error ended,
+//	Interrupt            or the user did; Claude Code ignores their output,
+//	                     so a waiting history goes on waiting
 //	UserPromptExpansion  runs a /sesh command and hands Claude its output
 //
 // Every run records what it did in ~/.sesh/hook-status.json.
@@ -50,6 +54,7 @@ func cmdHook(in io.Reader, out io.Writer) error {
 				return err
 			}
 		}
+	case "StopFailure", "Interrupt":
 	case "UserPromptExpansion":
 		if ev.CommandName != skillName {
 			return nil
@@ -76,10 +81,7 @@ func cmdHook(in io.Reader, out io.Writer) error {
 			return nil
 		}
 	}
-	os.MkdirAll(seshHome(), 0o700)
-	if unlock, err := lockFile(filepath.Join(seshHome(), "hook.lock")); err == nil {
-		defer unlock()
-	}
+	defer lockSaves()()
 	recordHook(ev, hookKeep(ev))
 	return nil
 }
@@ -231,14 +233,9 @@ func hookKeep(ev hookInput) string {
 	// The next hook waits for this one's lock, so nothing here may run on.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	st, err := openStore(ctx)
-	if err != nil {
-		return "error: " + err.Error()
-	}
-	res, err := sesh.Save(ctx, sesh.SaveOptions{
-		Store: st, SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
-		Vault: v, Host: hostLabel(),
-		KeepSecrets: keepSecrets(), ScanCache: scanCache(ev.SessionID), ScanBudget: hookScanBudget,
+	res, err := save(ctx, sesh.SaveOptions{
+		SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
+		Vault: v, ScanBudget: hookScanBudget,
 	})
 	var inc *redact.Incomplete
 	if errors.As(err, &inc) {
@@ -247,7 +244,6 @@ func hookKeep(ev hookInput) string {
 	if err != nil {
 		return "error: " + err.Error()
 	}
-	markSynced(ev.TranscriptPath)
 	return saveSummary(res)
 }
 
@@ -276,6 +272,16 @@ func statusText() string {
 	if data, err := os.ReadFile(filepath.Join(seshHome(), "hook-status.json")); err == nil {
 		fmt.Fprintf(&b, "last hook run: %s\n", strings.TrimSpace(string(data)))
 	}
+	var failed []string
+	for id, s := range loadState() {
+		if _, err := os.Stat(s.Path); s.Failed != "" && err == nil {
+			failed = append(failed, fmt.Sprintf("  %s  %s\n", id[:min(8, len(id))], s.Failed))
+		}
+	}
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		b.WriteString("sessions whose last save failed, which sesh sync saves:\n" + strings.Join(failed, ""))
+	}
 	return b.String()
 }
 
@@ -294,6 +300,7 @@ func recordHook(ev hookInput, result string) {
 		"event":   ev.Event,
 		"session": ev.SessionID,
 		"host":    hostLabel(),
+		"vault":   vaultName(),
 		"result":  result,
 	}
 	data, _ := json.Marshal(rec)

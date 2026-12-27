@@ -210,19 +210,13 @@ func cmdSave(args []string) error {
 // saveSession saves a session, writing a summary to ew and its share token
 // to w. A scanBudget above zero limits the time spent scanning for secrets.
 func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Duration) error {
-	ctx := context.Background()
-	st, err := openStore(ctx)
-	if err != nil {
-		return err
-	}
 	v, err := loadVault()
 	if err != nil {
 		return err
 	}
-	res, err := sesh.Save(ctx, sesh.SaveOptions{
-		Store: st, SessionID: sid, TranscriptPath: tpath, Dir: dir,
-		Vault: v, TokenDir: tokenDir(), Host: hostLabel(),
-		KeepSecrets: keepSecrets(), ScanCache: scanCache(sid), ScanBudget: scanBudget,
+	res, err := save(context.Background(), sesh.SaveOptions{
+		SessionID: sid, TranscriptPath: tpath, Dir: dir,
+		Vault: v, TokenDir: tokenDir(), ScanBudget: scanBudget,
 	})
 	if err != nil {
 		return err
@@ -230,6 +224,26 @@ func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Durati
 	fmt.Fprintln(ew, saveSummary(res))
 	fmt.Fprintln(w, res.Token)
 	return nil
+}
+
+// save saves the session o describes with this device's settings, in o's
+// store or else the configured one, and notes how it went for sync and
+// sesh status.
+func save(ctx context.Context, o sesh.SaveOptions) (*sesh.SaveResult, error) {
+	before, found := stamp(o.TranscriptPath)
+	var res *sesh.SaveResult
+	var err error
+	if o.Store == nil {
+		o.Store, err = openStore(ctx)
+	}
+	if err == nil {
+		o.Host, o.KeepSecrets, o.ScanCache = hostLabel(), keepSecrets(), scanCache(o.SessionID)
+		res, err = sesh.Save(ctx, o)
+	}
+	if found {
+		noteSave(before, err)
+	}
+	return res, err
 }
 
 // resolveToken turns a restore argument into a share token: a token itself,

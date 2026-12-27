@@ -201,8 +201,8 @@ func (n Native) rewrite(data []byte, repoint func([]byte) []byte) ([]byte, error
 			continue
 		}
 		var r map[string]json.RawMessage
-		if err := json.Unmarshal(repoint(line), &r); err != nil {
-			return nil, fmt.Errorf("transcript: %w", err)
+		if json.Unmarshal(repoint(line), &r) != nil {
+			continue // as in Parse
 		}
 		var kind struct{ Type, Subtype, UUID string }
 		json.Unmarshal(line, &kind)
@@ -356,6 +356,7 @@ type Meta struct {
 	Started  time.Time // first timestamp
 	Updated  time.Time // last timestamp
 	Messages int       // user and assistant messages in the main conversation
+	Records  int       // lines of any kind that could be read
 }
 
 // ReadMeta extracts session metadata from a transcript. Unparseable lines
@@ -370,6 +371,7 @@ func ReadMeta(data []byte) Meta {
 		if json.Unmarshal(sc.Bytes(), &r) != nil {
 			continue
 		}
+		m.Records++
 		switch r.Type {
 		case "custom-title":
 			custom = r.CustomTitle
@@ -468,27 +470,24 @@ type Entry struct {
 // Parse extracts the main conversation from a transcript: user and assistant
 // text, tool calls and tool results. Thinking blocks, subagent sidechains,
 // harness-injected meta messages, compaction summaries (the transcript keeps
-// what they summarize) and non-message records are dropped.
+// what they summarize) and non-message records are dropped. So are lines
+// that can't be read, such as one a crash cut short: they are no reason to
+// lose the rest.
 func Parse(data []byte) ([]Entry, error) {
 	var out []Entry
 	sc := bufio.NewScanner(bytes.NewReader(data))
 	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
-	line := 0
 	for sc.Scan() {
-		line++
-		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
-			continue
-		}
 		var r record
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil {
-			return nil, fmt.Errorf("transcript line %d: %w", line, err)
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
 		}
 		if (r.Type != "user" && r.Type != "assistant") || r.IsSidechain || r.IsMeta || r.IsSummary || len(r.Message) == 0 {
 			continue
 		}
 		var m message
-		if err := json.Unmarshal(r.Message, &m); err != nil {
-			return nil, fmt.Errorf("transcript line %d message: %w", line, err)
+		if json.Unmarshal(r.Message, &m) != nil {
+			continue
 		}
 		var s string
 		if json.Unmarshal(m.Content, &s) == nil {
@@ -498,8 +497,8 @@ func Parse(data []byte) ([]Entry, error) {
 			continue
 		}
 		var blocks []block
-		if err := json.Unmarshal(m.Content, &blocks); err != nil {
-			return nil, fmt.Errorf("transcript line %d content: %w", line, err)
+		if json.Unmarshal(m.Content, &blocks) != nil {
+			continue
 		}
 		for _, b := range blocks {
 			switch b.Type {

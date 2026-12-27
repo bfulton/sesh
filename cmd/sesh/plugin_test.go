@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -58,12 +59,19 @@ func TestPluginFiles(t *testing.T) {
 		t.Error("SKILL.md runs a shell command; its arguments would reach the shell")
 	}
 	var hooks struct {
-		Hooks map[string][]struct{ Matcher string }
+		Hooks map[string][]struct {
+			Matcher string
+			Hooks   []struct{ Args []string }
+		}
 	}
 	data, _ := os.ReadFile(filepath.Join(root, "plugin", "hooks", "hooks.json"))
 	json.Unmarshal(data, &hooks)
-	if exp := hooks.Hooks["UserPromptExpansion"]; len(exp) != 1 || exp[0].Matcher != skillName {
-		t.Errorf("UserPromptExpansion hooks = %+v, want one matching %q", exp, skillName)
+	// Every way a turn ends has its own event.
+	for event, matcher := range map[string]string{"UserPromptExpansion": skillName, "Stop": "", "StopFailure": "", "Interrupt": ""} {
+		h := hooks.Hooks[event]
+		if len(h) != 1 || h[0].Matcher != matcher || len(h[0].Hooks) != 1 || !slices.Equal(h[0].Hooks[0].Args, []string{"hook"}) {
+			t.Errorf("%s hooks = %+v, want sesh hook for matcher %q", event, h, matcher)
+		}
 	}
 }
 

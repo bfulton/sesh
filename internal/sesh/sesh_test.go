@@ -211,6 +211,129 @@ func TestSaveWithVault(t *testing.T) {
 	}
 }
 
+// brokenGet is a store that can't be read for the moment.
+type brokenGet struct{ store.Store }
+
+func (brokenGet) Get(context.Context, string) ([]byte, error) {
+	return nil, errors.New("connection reset")
+}
+
+// sync saves a session's conversation alone, in place of what the plugin's
+// hook saved. The working copy in that save stays, as it was then.
+func TestConversationSaveKeepsWorkingCopy(t *testing.T) {
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "remote.git")
+	src := filepath.Join(tmp, "src")
+	run(t, tmp, "git", "init", "-q", "--bare", "-b", "main", remote)
+	run(t, tmp, "git", "clone", "-q", remote, src)
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v1\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "gone.txt"), []byte("old\n"), 0o644)
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "v1")
+	run(t, src, "git", "push", "-q", "origin", "main")
+	// A GitHub-token-shaped string made at run time, so none sits in the source.
+	fake := "ghp_" + strings.Repeat("aB3dE5gH7j", 4)[:36]
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2 with "+fake+"\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "notes.md"), []byte("untracked notes\n"), 0o644)
+	os.Remove(filepath.Join(src, "gone.txt"))
+
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte(transcriptJSONL), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	key, _ := token.New()
+	v := &vault.Vault{Key: key}
+	ctx := context.Background()
+	o := SaveOptions{Store: st, SessionID: "sess-1", TranscriptPath: tpath, Dir: src, Vault: v}
+	saved, err := Save(ctx, o)
+	if err != nil || saved.Redacted != 1 {
+		t.Fatalf("save: %+v, %v; want one secret redacted", saved, err)
+	}
+
+	// The session ends, which adds to its transcript, and the repo moves on.
+	os.WriteFile(tpath, []byte(transcriptJSONL+`{"type":"user","message":{"role":"user","content":"One last thing."}}`+"\n"), 0o600)
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v3, of another session\n"), 0o644)
+	o.Dir, o.SkipWorktree = "", true
+	broken := o
+	broken.Store = brokenGet{st}
+	if _, err := Save(ctx, broken); err == nil {
+		t.Error("saved over a last save that couldn't be read")
+	}
+	after, err := Save(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Redacted != 1 || after.Entry.Repo != saved.Entry.Repo || after.Entry.Branch != saved.Entry.Branch {
+		t.Errorf("second save: %d redacted, entry %+v; want 1 and the repo and branch of %+v", after.Redacted, after.Entry, saved.Entry)
+	}
+
+	dst := filepath.Join(tmp, "dst")
+	run(t, tmp, "git", "clone", "-q", remote, dst)
+	res, err := Restore(ctx, RestoreOptions{Store: st, Token: after.Token, Dir: dst})
+	if err != nil || res.Worktree != "" {
+		t.Fatalf("working copy not restored: %q, %v", res.Worktree, err)
+	}
+	if !strings.Contains(res.Rendered, "One last thing.") {
+		t.Error("the history is the first save's")
+	}
+	app, _ := os.ReadFile(filepath.Join(dst, "app.txt"))
+	notes, _ := os.ReadFile(filepath.Join(dst, "notes.md"))
+	if !strings.HasPrefix(string(app), "v2 with [REDACTED:") || string(notes) != "untracked notes\n" {
+		t.Errorf("app.txt = %q, notes.md = %q; want the first save's", app, notes)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "gone.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("gone.txt is back: %v", err)
+	}
+}
+
+// A line that a crash cut short, or that isn't JSON at all, costs that line
+// and not the session.
+func TestSaveWithDamagedLines(t *testing.T) {
+	tmp := t.TempDir()
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte("\x00\x00\x00\n"+transcriptJSONL+`{"type":"user","message":{"role":"user","content":7}}
+{"type":"user","message":{"role":"user","content":"The power w`), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	ctx := context.Background()
+	for _, keep := range []bool{false, true} { // with secrets kept, so are the damaged lines
+		saved, err := Save(ctx, SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, SkipWorktree: true,
+			TokenDir: filepath.Join(tmp, "tok"), KeepSecrets: keep})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := Restore(ctx, RestoreOptions{Store: st, Token: saved.Token, Dir: tmp, Native: true, Home: tmp})
+		if err != nil || res.NativeErr != "" {
+			t.Fatalf("restore: %v, native %q", err, res.NativeErr)
+		}
+		native, _ := os.ReadFile(res.NativePath)
+		if !strings.Contains(res.Rendered, "garnet4242") || !strings.Contains(string(native), "garnet4242") || strings.Contains(string(native), "The power w") {
+			t.Errorf("rendered:\n%s\nnative:\n%s", res.Rendered, native)
+		}
+	}
+}
+
+// A transcript that lost everything isn't saved over the session's last save.
+func TestSaveRefusesEmptiedTranscript(t *testing.T) {
+	tmp := t.TempDir()
+	tpath := filepath.Join(tmp, "session.jsonl")
+	os.WriteFile(tpath, []byte(transcriptJSONL), 0o600)
+	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	ctx := context.Background()
+	o := SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, SkipWorktree: true, TokenDir: filepath.Join(tmp, "tok")}
+	saved, err := Save(ctx, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, left := range []string{"", "\n", "\x00\x00\x00\x00"} {
+		os.WriteFile(tpath, []byte(left), 0o600)
+		if _, err := Save(ctx, o); err == nil {
+			t.Errorf("a transcript holding %q was saved", left)
+		}
+	}
+	if a, err := Fetch(ctx, st, saved.Token); err != nil || !strings.Contains(string(a.Transcript), "garnet4242") {
+		t.Errorf("the good save is gone: %v", err)
+	}
+}
+
 // Claude Code moves a session's transcript to another project folder when
 // the session changes folder. It is still one session: one catalog entry,
 // one share token, holding the latest save.
