@@ -85,10 +85,19 @@ func cmdHook(in io.Reader, out io.Writer) error {
 			return nil
 		}
 	}
+	if ev.Event == "StopFailure" || ev.Event == "Interrupt" {
+		time.Sleep(lastWrites)
+	}
 	defer lockSaves()()
 	recordHook(ev, hookKeep(ev))
 	return nil
 }
+
+// lastWrites is how long a hook gives Claude Code to write the end of a turn
+// that was cut short, such as the reply up to there: with Claude Code
+// 2.1.358 it came up to 0.1 s after the hook started. A turn that ends
+// normally is written before its hook starts.
+var lastWrites = time.Second
 
 // hookContextLimit is the most hook context, in characters, that Claude Code
 // hands the model as is. Past about 10,000 the model gets only a short

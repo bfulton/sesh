@@ -162,6 +162,8 @@ func TestFailedSaveShowsInStatus(t *testing.T) {
 func TestHookSavesHoweverTheTurnEnds(t *testing.T) {
 	home, write := syncHome(t)
 	t.Setenv("SESH_HOOK_DETACHED", "1") // save in this process, not a detached copy
+	defer func(d time.Duration) { lastWrites = d }(lastWrites)
+	lastWrites = 300 * time.Millisecond
 	repo := filepath.Join(home, "repo")
 	git := func(args ...string) {
 		t.Helper()
@@ -180,9 +182,15 @@ func TestHookSavesHoweverTheTurnEnds(t *testing.T) {
 	for i, event := range []string{"StopFailure", "Interrupt", "Stop"} {
 		os.WriteFile(filepath.Join(repo, fmt.Sprintf("notes%d.md", i)), []byte("notes\n"), 0o600)
 		ev := fmt.Sprintf(`{"hook_event_name":%q,"session_id":"aaaaaaaa-1","transcript_path":%q,"cwd":%q}`, event, tp, repo)
+		if event != "Stop" { // whose turn is written before the hook starts
+			time.AfterFunc(lastWrites/10, func() { write("aaaaaaaa-1", "Write the notes, until "+event) })
+		}
 		var out strings.Builder
 		if err := cmdHook(strings.NewReader(ev), &out); err != nil {
 			t.Fatal(err)
+		}
+		if saved, _, err := runCmd(t, "show", "aaaaaaaa"); event != "Stop" && !strings.Contains(saved, "until "+event) {
+			t.Errorf("%s: the end of the turn isn't saved: %v\n%s", event, err, saved)
 		}
 		if got := strings.Contains(out.String(), "the restored history"); got != (event == "Stop") {
 			t.Errorf("%s: printed %q", event, out.String())
