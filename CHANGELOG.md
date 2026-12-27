@@ -6,42 +6,83 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-27
+
 ### Added
 
 - `sesh init -aws BUCKET[/PREFIX]` sets up S3 storage with your own AWS
   credentials: it makes the bucket if there is none, and an IAM user whose
-  policy lets it read, write and list the vault's prefix alone, and saves
-  that user's access key in the vault's settings.
-- Named vaults. `sesh init NAME` sets up a vault in `~/.sesh/NAME`, stored
-  under `NAME` in the bucket, and `SESH_VAULT=NAME` selects it. The first
-  vault is `default`.
+  policy lets it read, write and list the vault's objects alone, saves that
+  user's access key in the vault's settings, and checks that it works. It
+  refuses a place that holds another vault, such as one set up there from
+  another computer, and says how to use that one.
+- Named vaults. `sesh init NAME` sets up a vault in `~/.sesh/NAME`, and
+  `SESH_VAULT=NAME` selects it. `-aws` stores it under `NAME` in the bucket.
+  The first vault is `default`.
 - `sesh env` prints the variables that give a cloud environment your vault.
 - sesh refuses an AWS bucket that could be public: one without all four
-  Block Public Access settings on, checked at `sesh init -aws` and again
-  when a command opens the store, at most an hour after the last pass. With `aws_account_id` (`SESH_AWS_ACCOUNT_ID`),
-  which `sesh init -aws` sets, it also refuses a bucket another account owns.
+  Block Public Access settings on, checked at `sesh init` and again when a
+  command opens the store, at most an hour after the last pass. With
+  `aws_account_id` (`SESH_AWS_ACCOUNT_ID`), which `sesh init -aws` sets, it
+  also refuses a bucket another account owns.
+- The plugin saves a session also when an API error ends a turn, or when you
+  interrupt it, which needs Claude Code 2.1.335 or later. Until now it did so
+  only after the next turn that ended normally.
+- `sesh status` lists the sessions on this device whose last save failed.
 
 ### Changed
 
 - Each vault's settings and local state are in `~/.sesh/<vault>/`; the
-  shared `~/.sesh/config` and `~/.sesh/key` are gone. The vault's `config`
-  holds its S3 settings too, and the `SESH_` variables override them.
+  shared `~/.sesh/config` and `~/.sesh/key` are gone.
 - An s3 store keeps its objects directly under its prefix, no longer under
   `PREFIX/sesh/`. To keep reading a store set up before, add `/sesh` to its
   URL.
-
-- An S3 store is configured from sesh's own variables only:
+- An S3 store takes its settings from the vault's `config`, where `sesh init`
+  saves them, and from sesh's own variables, which override it:
   `SESH_AWS_ACCESS_KEY_ID`, `SESH_AWS_SECRET_ACCESS_KEY`,
   `SESH_AWS_SESSION_TOKEN`, `SESH_AWS_REGION` and `SESH_AWS_ENDPOINT_URL_S3`.
   It no longer reads the `AWS_` variables or shared AWS config files, which
   other AWS tools share, so sesh's credentials and theirs can't mix.
+- `sesh restore` and `sesh show` take a title's words without quotes, and
+  commands refuse arguments that they would otherwise ignore.
+- Building sesh needs Go 1.26.12 or later.
+
+### Security
+
+- Go 1.26.12 and github.com/andybalholm/brotli v1.2.7 fix six advisories in
+  code sesh calls: GO-2026-6809, GO-2026-6859, GO-2026-6888, GO-2026-7049,
+  GO-2026-7051 and GO-2026-7052. golang.org/x/crypto v0.59.0 fixes
+  GO-2026-5932, in a package sesh doesn't use. govulncheck now finds none.
+- The error for a storage URL that can't be parsed no longer shows the URL,
+  which can hold a password.
 
 ### Fixed
 
+- `sesh sync` and `sesh watch` no longer erase the uncommitted work that the
+  plugin saved with a session. They save the conversation, and keep the
+  working copy of the session's last save.
+- After a change of storage, `sesh sync` saves every session to the new one.
+  It skipped those it had saved to the old one.
+- `sesh sync` saves what was added to a session while the plugin was saving
+  it. It took that for saved.
+- A damaged line in a transcript, such as one cut short by a crash, no longer
+  stops its session from being saved. The line is left out.
+- Restoring a share token that isn't in an S3 store says so, also when the
+  credentials can't list the whole bucket. S3 reports a missing object as
+  access denied then, and sesh passed that on.
+- A session whose archive was deleted from the store no longer fails `list`,
+  `search` and `show` for the whole vault. It is left out, with a note.
+- While the store can't be reached, the MCP server asks it at most once a
+  minute. It asked on every call, which could take over a minute each time.
 - The MCP server sees a session restored on this device at once. It missed
   one restored within a few milliseconds of its last read until its next
   pull, up to a minute later, because it compared the cache folder's
   modification time, which comes from a coarse clock, with its own.
+- Two sesh processes that download the same sessions at once no longer fail.
+- When the plugin can't install sesh, `/sesh` also says why the download
+  failed. It said only that Go isn't installed.
+- On Windows, a folder works as storage, which is what `sesh init` sets up by
+  default.
 
 ## [0.4.0] - 2026-10-13
 
@@ -159,6 +200,7 @@ The first release.
   which could be another tool of the same name or a different version. It
   runs `SESH_BIN`, or the copy it installed.
 
-[Unreleased]: https://github.com/bfulton/sesh/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/bfulton/sesh/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/bfulton/sesh/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/bfulton/sesh/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/bfulton/sesh/releases/tag/v0.3.0
