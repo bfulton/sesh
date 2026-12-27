@@ -248,6 +248,7 @@ func TestLatin1(t *testing.T) {
 		in     string
 	}{
 		"text":  {p.Text, "caf\xe9 \xff\nTOKEN=" + secret + "\nna\xefve\n"},
+		"zeros": {p.Text, "\x00\x00TOKEN=" + secret + "\x00na\u00efve\x00"}, // as env -0 prints it
 		"patch": {p.Patch, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,3 @@\n-caf\xe9\n+caf\xe9 \xff\n+TOKEN=" + secret + "\n+na\xefve\n"},
 	} {
 		out, err := c.redact("x", []byte(c.in))
@@ -258,7 +259,7 @@ func TestLatin1(t *testing.T) {
 			t.Errorf("%s: %q, want %q", what, out, want)
 		}
 	}
-	bin := "a\x00b " + secret
+	bin := "a\x00b\xff " + secret
 	if out, _ := p.Text("x", []byte(bin)); string(out) != bin {
 		t.Errorf("a binary file changed to %q", out)
 	}

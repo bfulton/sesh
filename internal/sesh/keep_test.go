@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bfulton/sesh/internal/archive"
 	"github.com/bfulton/sesh/internal/store"
@@ -89,9 +90,18 @@ func repo(t *testing.T) (clone func() string) {
 		return dir
 	}
 	first := clone()
-	commit(t, first, "app.txt", "v1\n")
+	earlier(t, func() { commit(t, first, "app.txt", "v1\n") })
 	run(t, first, "git", "push", "-q", "origin", "main")
 	return clone
+}
+
+// earlier runs f, whose commits are from an hour ago, as those are that a
+// clone gets from others. One of the same second as its clone counts as made
+// there.
+func earlier(t *testing.T, f func()) {
+	t.Setenv("GIT_COMMITTER_DATE", time.Now().Add(-time.Hour).Format(time.RFC3339))
+	f()
+	t.Setenv("GIT_COMMITTER_DATE", "")
 }
 
 func commit(t *testing.T, dir, file, text string) {
@@ -140,7 +150,7 @@ func TestSaveInNewContainer(t *testing.T) {
 	second.write("s/subagents/agent-a.jsonl", said("a2 rebuilt", "a3 went on"))
 	rebuilt := said("u3 rebuilt", "u4 rebuilt", "u5 again")
 	all := title + said("u1 first words", "u2 more", "u3 summary", "u4 then", "u5 again")
-	const clean = "no uncommitted changes here"
+	const clean = "nothing new here"
 	res, a := second.save(rebuilt)
 	check("new container", res, a, all, 1, clean)
 	if res.Turns != 5 {
@@ -233,19 +243,21 @@ func TestSaveKeepsWorktreeWithoutNewWork(t *testing.T) {
 	clone := repo(t)
 	src, other := clone(), clone()
 	run(t, src, "git", "checkout", "-q", "-b", "work")
-	commit(t, src, "pushed.txt", "pushed\n")
+	earlier(t, func() { commit(t, src, "pushed.txt", "pushed\n") })
 	run(t, src, "git", "push", "-q", "-u", "origin", "work")
 	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2\n"), 0o644)
 	newDevice(t, st, v, src).save(said("u1 one"))
 
 	dst, late := clone(), clone()
+	earlier(t, func() {
+		commit(t, other, "theirs.txt", "theirs\n")
+		run(t, other, "git", "push", "-q", "origin", "main")
+		commit(t, other, "pr.txt", "in a pull request\n") // on no branch of the remote
+		run(t, other, "git", "push", "-q", "origin", "main:refs/pull/7/head")
+	})
 	d := newDevice(t, st, v, dst)
-	for i, do := range [][]string{{"status"}, {"checkout", "-q", "work"}, {"checkout", "-q", "main"}, {"pull", "-q"}} {
-		if do[0] == "pull" {
-			commit(t, other, "theirs.txt", "theirs\n")
-			run(t, other, "git", "push", "-q", "origin", "main")
-		}
-		run(t, dst, append([]string{"git"}, do...)...)
+	for i, do := range []string{"status", "checkout -q work", "checkout -q main", "pull -q", "fetch -q origin pull/7/head", "checkout -q FETCH_HEAD", "checkout -q work", "merge -q --no-edit FETCH_HEAD"} {
+		run(t, dst, append([]string{"git"}, strings.Fields(do)...)...)
 		if res, a := d.save(said("u1 one", fmt.Sprintf("v%d on", i))); !res.Kept || a.Patches["app.txt"] == nil {
 			t.Errorf("after git %v: %+v", do, res)
 		}
@@ -254,6 +266,73 @@ func TestSaveKeepsWorktreeWithoutNewWork(t *testing.T) {
 	run(t, late, "git", "push", "-q", "origin", "main:mine")
 	if res, a := newDevice(t, st, v, late).save(said("u1 one", "w1 pushed")); res.Kept || len(a.Patches) != 0 {
 		t.Errorf("after a commit: %+v", res)
+	}
+}
+
+// Set-up can change the same files in every container, such as a lock file.
+// That is no work of the session either, unless it is all that was saved.
+func TestSaveKeepsWorktreeAfterSetup(t *testing.T) {
+	v, st := testVault(t)
+	clone := repo(t)
+	src := clone()
+	earlier(t, func() {
+		commit(t, src, "lock.txt", "1\n")
+		commit(t, src, "sample.txt", "a sample\n")
+	})
+	run(t, src, "git", "push", "-q", "origin", "main")
+	secret := fakeToken(rand.New(rand.NewSource(3))) // not in the save, which it is compared to
+	setup := func(dir, lock string) {
+		os.WriteFile(filepath.Join(dir, "lock.txt"), []byte(lock), 0o644)
+		os.WriteFile(filepath.Join(dir, ".npmrc"), []byte("token="+secret+"\n"), 0o644)
+		os.Remove(filepath.Join(dir, "sample.txt"))
+	}
+	setup(src, "2\n")
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2\n"), 0o644)
+	newDevice(t, st, v, src).save(said("u1 one"))
+
+	dst := clone()
+	setup(dst, "2\n")
+	d := newDevice(t, st, v, dst)
+	for range 2 {
+		if res, a := d.save(said("u1 one")); !res.Kept || strings.Join(sortedKeys(a.Patches), " ") != ".npmrc app.txt lock.txt" || len(a.Manifest.Deleted) != 1 {
+			t.Errorf("after the same set-up: %+v", res)
+		}
+	}
+	setup(dst, "3\n")
+	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || strings.Join(sortedKeys(a.Patches), " ") != ".npmrc lock.txt" {
+		t.Errorf("after another change: %+v", res)
+	}
+
+	// Nor does it bring the session back to another commit.
+	src, dst = clone(), clone()
+	earlier(t, func() { commit(t, src, "done.txt", "done\n") })
+	run(t, src, "git", "push", "-q", "origin", "main:work")
+	os.WriteFile(filepath.Join(src, "lock.txt"), []byte("4\n"), 0o644)
+	newDevice(t, st, v, src).save(said("u1 one"))
+	os.WriteFile(filepath.Join(dst, "lock.txt"), []byte("4\n"), 0o644)
+	if res, a := newDevice(t, st, v, dst).save(said("u1 one")); !res.Kept || a.Manifest.Base != run(t, src, "git", "rev-parse", "HEAD") {
+		t.Errorf("on another commit: %+v", res)
+	}
+}
+
+// After a restore the work is what is here, from the next save on.
+func TestSaveAfterRestore(t *testing.T) {
+	v, st := testVault(t)
+	clone := repo(t)
+	src, dst := clone(), clone()
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2\n"), 0o644)
+	os.WriteFile(filepath.Join(src, "new.txt"), []byte("new\n"), 0o644)
+	res, _ := newDevice(t, st, v, src).save(said("u1 one"))
+	if back, err := Restore(context.Background(), RestoreOptions{Store: st, Token: res.Token, Dir: dst}); err != nil || back.Worktree != "" {
+		t.Fatal(err, back)
+	}
+	d := newDevice(t, st, v, dst)
+	if res, a := d.save(said("u1 one")); res.Kept || res.Last.Work == "" || len(a.Patches) != 2 {
+		t.Errorf("after a restore: %+v", res)
+	}
+	os.Remove(filepath.Join(dst, "new.txt"))
+	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || len(a.Patches) != 1 {
+		t.Errorf("after undoing some of it: %+v", res)
 	}
 }
 
@@ -375,7 +454,7 @@ func TestSaveReadsLastSaveOnlyIfNeeded(t *testing.T) {
 		}
 		return a
 	}
-	step("first save", d, said("u1 one"), 0)
+	step("first save", d, said("u1 one"), 1) // there could be one without its entry
 	os.Remove(filepath.Join(d.home, "memory", "old.md"))
 	if a := step("next save", d, said("u1 one", "u2 two"), 0); len(a.Memory) != 0 {
 		t.Error("a memory file deleted here is still in the save")
@@ -401,7 +480,7 @@ func TestSaveReadsLastSaveOnlyIfNeeded(t *testing.T) {
 	old.write("s/tool-results/two.txt", "two")
 	old.write("memory/a.md", "a\n")
 	old.write("memory/b.md", "b\n")
-	step("a session with tool outputs", old, said("u1 one"), 0)
+	step("a session with tool outputs", old, said("u1 one"), 1)
 	old.write("s/tool-results/three.txt", "three")
 	step("with one more", old, said("u1 one", "u2 two"), 0)
 	os.Remove(filepath.Join(old.home, "s", "tool-results", "one.txt"))
@@ -414,7 +493,7 @@ func TestSaveReadsLastSaveOnlyIfNeeded(t *testing.T) {
 
 	bare := newDevice(t, st, v, "")
 	bare.o.SessionID = "t"
-	step("a session with no working copy", bare, said("u1 one"), 0)
+	step("a session with no working copy", bare, said("u1 one"), 1)
 	step("its next save", bare, said("u1 one", "u2 two"), 0)
 }
 
@@ -439,8 +518,8 @@ func TestSaveKeepsWorktreeWhenCaptureFails(t *testing.T) {
 	}
 }
 
-// A save cut short by a crash is no reason to stop saving, and a damaged
-// catalog entry none to overwrite the archive unread.
+// A save cut short by a crash is no reason to stop saving, and a damaged or
+// missing catalog entry none to overwrite the archive unread.
 func TestSaveOverDamage(t *testing.T) {
 	v, st := testVault(t)
 	d := newDevice(t, st, v, "")
@@ -458,6 +537,10 @@ func TestSaveOverDamage(t *testing.T) {
 	st.Put(ctx, v.EntryName("s"), []byte("damaged"))
 	if _, a := d.save(said("u2 two", "u3 three")); string(a.Transcript) != said("u1 one", "u2 two", "u3 three") {
 		t.Errorf("with a damaged entry: %s", a.Transcript)
+	}
+	os.Remove(filepath.Join(st.Root, filepath.FromSlash(v.EntryName("s"))))
+	if _, a := d.save(said("u3 three", "u4 four")); string(a.Transcript) != said("u1 one", "u2 two", "u3 three", "u4 four") {
+		t.Errorf("without its entry: %s", a.Transcript)
 	}
 
 	// One that is whole, but that this version can't read, is.

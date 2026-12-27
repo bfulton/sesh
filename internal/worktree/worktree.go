@@ -3,10 +3,14 @@
 package worktree
 
 import (
+	"bufio"
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path"
@@ -26,6 +30,7 @@ type Capture struct {
 	Pushed  bool              // whether Base is reachable from a remote-tracking ref
 	Patches map[string][]byte // path -> binary patch against Base
 	Deleted []string          // paths present in Base and absent from the working copy
+	Edited  []string          // those of both that aren't committed, or not as they are
 	LeftOut []string          // changed files, new folders and repositories inside this one, not captured; folders end in /
 }
 
@@ -66,6 +71,11 @@ func Take(dir string) (*Capture, error) {
 	if _, err := st.git(nil, append([]string{"-c", "core.safecrlf=false", "add", "-A"}, rest...)...); err != nil {
 		return nil, err
 	}
+	edited, err := st.git(nil, append([]string{"diff-index", "--cached", "--name-only", "--no-renames", "-z", "HEAD"}, rest...)...)
+	if err != nil {
+		return nil, err
+	}
+	c.Edited = split(edited)
 
 	// Not git diff, which follows the settings for how a person wants to see
 	// changes, such as diff.noprefix, diff.external and color.ui.
@@ -112,7 +122,7 @@ func Take(dir string) (*Capture, error) {
 		}
 		// .gitattributes can call any file binary. As text, its secrets are found.
 		if bytes.Contains(c.Patches[p], []byte("\nGIT binary patch\n")) && isText(filepath.Join(root, filepath.FromSlash(p))) {
-			text, err := st.git(nil, "diff-index", "--cached", "--no-renames", "--patch", "--text", "--full-index", c.Base, "--", ":(literal)"+p)
+			text, err := st.git(nil, "diff-index", "--cached", "--no-renames", "--patch", "--text", "--full-index", "--diff-filter=d", c.Base, "--", ":(literal)"+p)
 			if err != nil {
 				return nil, err
 			}
@@ -160,25 +170,35 @@ func newStage(root, dir string) (stage, error) {
 }
 
 func (s stage) git(stdin io.Reader, args ...string) ([]byte, error) {
-	env := []string{"GIT_INDEX_FILE=" + filepath.Join(s.dir, "index"), "GIT_OBJECT_DIRECTORY=" + filepath.Join(s.dir, "objects"), "GIT_DIFF_OPTS="}
-	return gitBytes(s.root, env, stdin, append([]string{"-c", "lfs.storage=" + filepath.Join(s.dir, "lfs")}, args...)...)
+	var out bytes.Buffer
+	if err := s.gitTo(&out, stdin, args...); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
-// maxChanged caps the changed files in one capture, in bytes, and maxLeftOut
-// how many it leaves out for that. Tests lower them.
-var maxChanged, maxLeftOut = int64(64 << 20), 100
+func (s stage) gitTo(out io.Writer, stdin io.Reader, args ...string) error {
+	env := []string{"GIT_INDEX_FILE=" + filepath.Join(s.dir, "index"), "GIT_OBJECT_DIRECTORY=" + filepath.Join(s.dir, "objects"), "GIT_DIFF_OPTS="}
+	return gitTo(out, s.root, env, stdin, append([]string{"-c", "lfs.storage=" + filepath.Join(s.dir, "lfs")}, args...)...)
+}
 
-// leftOut returns what a capture leaves out: repositories inside this one,
-// which git would only name, and of the changed files the largest, so that
-// the others fit in maxChanged. A folder with nothing but new files, such as
-// node_modules, counts as one. Git needn't read any of them.
+// maxChanged caps the changes in one capture, in bytes. Tests lower it.
+var maxChanged int64 = 64 << 20
+
+// maxNames caps the names of what is left out for that, which git gets as
+// arguments: Windows takes 32 KB of them.
+const maxNames = 24 << 10
+
+// leftOut returns what a capture leaves out: repositories inside this one, of
+// which git would only keep a commit id, and what tooLarge names. Git needn't
+// read any of them.
 func (s stage) leftOut(base string) ([]string, error) {
 	list := func(args ...string) ([]string, error) {
 		out, err := s.git(nil, args...)
 		return split(out), err
 	}
 	s.git(nil, "update-index", "-q", "--refresh") // else a file that was only touched counts as changed
-	changed, err := list("diff-index", "--name-only", "--no-renames", "-z", base)
+	changed, err := list("diff-index", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", base)
 	if err != nil {
 		return nil, err
 	}
@@ -188,58 +208,179 @@ func (s stage) leftOut(base string) ([]string, error) {
 	}
 	var out []string
 	size := map[string]int64{}
-	var total int64
 	for _, p := range slices.Concat(changed, added) {
-		if strings.HasSuffix(p, "/") {
+		file := filepath.Join(s.root, filepath.FromSlash(p))
+		fi, err := os.Lstat(file)
+		switch {
+		case strings.HasSuffix(p, "/"):
 			out = append(out, p)
-		} else if fi, err := os.Lstat(filepath.Join(s.root, filepath.FromSlash(p))); err == nil && fi.Mode().IsRegular() {
-			total += fi.Size() - size[p]
+		case err != nil: // deleted
+		case fi.Mode().IsRegular():
 			size[p] = fi.Size()
-		}
-	}
-	if total <= maxChanged {
-		return out, nil
-	}
-
-	folders, err := list("ls-files", "--others", "--exclude-standard", "--directory", "-z")
-	if err != nil {
-		return nil, err
-	}
-	allNew := map[string]bool{}
-	for _, p := range folders {
-		allNew[strings.TrimSuffix(p, "/")] = true
-	}
-	for _, p := range added {
-		for d := path.Dir(p); d != "."; d = path.Dir(d) {
-			if allNew[d] {
-				size[d+"/"] += size[p]
-				delete(size, p)
-				break
+		case fi.IsDir(): // a submodule at another commit, or with changes in it
+			if _, err := os.Lstat(filepath.Join(file, ".git")); err == nil {
+				out = append(out, p+"/")
 			}
 		}
 	}
-	largest := make([]string, 0, len(size))
-	for p := range size {
-		largest = append(largest, p)
+	if sum(size) > maxChanged {
+		s.measure(base, size)
 	}
-	sort.Slice(largest, func(i, j int) bool {
-		a, b := size[largest[i]], size[largest[j]]
-		return a > b || a == b && largest[i] < largest[j]
-	})
-	left := total
-	for n, p := range largest {
-		if left <= maxChanged {
-			break
+	if sum(size) > maxChanged {
+		folders, err := list("ls-tree", "-r", "-d", "--name-only", "-z", base)
+		if err != nil {
+			return nil, err
 		}
-		if n == maxLeftOut {
-			return nil, fmt.Errorf("its changed files come to %d MB, too many for the %d MB a save holds; list what isn't needed in .gitignore", total>>20, maxChanged>>20)
+		large, err := tooLarge(size, folders)
+		if err != nil {
+			return nil, err
 		}
-		left -= size[p]
-		out = append(out, p)
+		out = append(out, large...)
 	}
 	sort.Strings(out)
-	return out, nil
+	return slices.Compact(out), nil
 }
+
+// measure sets the size of edited files to that of their patches, which is
+// all that a capture takes of them: a line changed in a large file, or in each
+// of thousands, isn't much. Files that Git LFS keeps travel whole.
+func (s stage) measure(base string, size map[string]int64) {
+	diff := func(out io.Writer, args ...string) error {
+		args = append([]string{"-c", "core.quotePath=false", "diff-index", "--no-renames", "--ignore-submodules", "--diff-filter=M"}, args...)
+		return s.gitTo(out, nil, append(slices.Clone(withoutLFS), args...)...)
+	}
+	var names bytes.Buffer
+	if diff(&names, "--name-only", "-z", base) != nil {
+		return
+	}
+	edited := map[string]int64{}
+	for _, p := range split(names.Bytes()) {
+		edited[p] = size[p]
+	}
+	// Git takes a second, and 6 times its size in memory, for a file of 50 MB.
+	// So the largest keep their size, if one or all of them are too much.
+	args, left := []string{"--patch", "--text", base, "--"}, sum(edited)
+	for i, p := range largest(edited) {
+		if edited[p] <= 2*maxChanged && left <= 16*maxChanged {
+			break
+		}
+		if i == 100 {
+			return
+		}
+		left -= edited[p]
+		args = append(args, ":(exclude,literal)"+p)
+	}
+
+	r, w := io.Pipe()
+	go func() { w.CloseWithError(diff(w, args...)) }()
+	patches := bufio.NewReaderSize(r, 64<<10)
+	length := map[string]int64{}
+	var file string
+	var err error
+	for err == nil || err == bufio.ErrBufferFull {
+		var line []byte
+		line, err = patches.ReadSlice('\n')
+		if bytes.HasPrefix(line, []byte("diff --git ")) { // a/NAME b/NAME; one that git quotes isn't found
+			file, _, _ = strings.Cut(strings.TrimPrefix(string(line), "diff --git a/"), " b/")
+		}
+		length[file] += int64(len(line))
+	}
+	if err != io.EOF {
+		return
+	}
+	for p, n := range length {
+		if n < size[p] {
+			size[p] = n
+		}
+	}
+}
+
+// tooLarge returns which of the changed files, by their sizes, to leave out
+// so that the others come to maxChanged at most: the largest. If those are
+// many, a new folder with some of them in many of its subfolders goes as one,
+// such as node_modules, so that what someone wrote beside it stays. Those in
+// folders, which aren't new, go as one only if there are too many names
+// otherwise. The names of folders end in a slash.
+func tooLarge(size map[string]int64, folders []string) ([]string, error) {
+	old := map[string]bool{}
+	for _, d := range folders {
+		old[d] = true
+	}
+	total := sum(size)
+	for {
+		names, n, long := largest(size), 0, 0
+		for left := total; left > maxChanged; n++ {
+			left -= size[names[n]]
+			long += len(":(exclude,literal)") + len(names[n]) + 1
+		}
+		// How many parts of each folder have to go, or lose something, and how
+		// many of a new folder's subfolders.
+		parts, subfolders, seen := map[string]int{}, map[string]int{}, map[string]bool{}
+		for _, p := range names[:n] {
+			for part, d := p, path.Dir(p); d != "." && !seen[part]; part, d = d, path.Dir(d) {
+				seen[part] = true
+				parts[d]++
+				if part != p && !old[d] {
+					subfolders[d]++
+				}
+			}
+		}
+		count, most := subfolders, highest(subfolders)
+		if n <= 100 || most < 10 {
+			if long <= maxNames {
+				return names[:n], nil
+			}
+			if count, most = parts, highest(parts); most < 2 {
+				return nil, fmt.Errorf("its changes come to %d MB, too many for the %d MB a save holds; list what isn't needed in .gitignore", total>>20, maxChanged>>20)
+			}
+		}
+		// Those with the most go as one, other than what has another inside.
+		one := map[string]bool{}
+		for d, n := range count {
+			if n == most {
+				one[d] = true
+			}
+		}
+		for d := range one {
+			for d = path.Dir(d); d != "."; d = path.Dir(d) {
+				delete(one, d)
+			}
+		}
+		for _, p := range names {
+			for d := path.Dir(p); d != "."; d = path.Dir(d) {
+				if one[d] {
+					size[d+"/"] += size[p]
+					delete(size, p)
+					break
+				}
+			}
+		}
+	}
+}
+
+func sum(size map[string]int64) (total int64) {
+	for _, n := range size {
+		total += n
+	}
+	return total
+}
+
+func highest(count map[string]int) (most int) {
+	for _, n := range count {
+		most = max(most, n)
+	}
+	return most
+}
+
+// largest returns the names in size, the largest first.
+func largest(size map[string]int64) []string {
+	return slices.SortedFunc(maps.Keys(size), func(a, b string) int {
+		return cmp.Or(cmp.Compare(size[b], size[a]), cmp.Compare(a, b))
+	})
+}
+
+// withoutLFS has git take the files that Git LFS keeps as they are.
+var withoutLFS = []string{"-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false"}
 
 // addLFS adds the content of the changed files that Git LFS keeps, in place
 // of its pointers: until it is pushed, only this clone has that content.
@@ -258,8 +399,7 @@ func (s stage) addLFS(changed []byte) error {
 		return nil
 	}
 	_, err = s.git(strings.NewReader(lfs.String()),
-		"-c", "filter.lfs.process=", "-c", "filter.lfs.clean=", "-c", "filter.lfs.required=false",
-		"add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul")
+		append(slices.Clone(withoutLFS), "add", "--renormalize", "--pathspec-from-file=-", "--pathspec-file-nul")...)
 	return err
 }
 
@@ -364,8 +504,9 @@ func apply(root string, patches map[string][]byte, deleted []string) error {
 
 // base picks the commit patches are taken against: the newest one on the
 // current branch that a branch of the remote has too, as far as this clone
-// knows, so that a fresh clone can fetch it. What was committed since travels
-// as file content. If the remote has none, it is HEAD.
+// knows, so that a fresh clone can fetch it. After a merge there can be one on
+// each side; the one that fewer files changed from is taken. What was committed
+// since travels as file content. If the remote has none, it is HEAD.
 func base(root string) (commit string, pushed bool, err error) {
 	head, err := git(root, nil, "rev-parse", "HEAD")
 	if err != nil {
@@ -377,18 +518,42 @@ func base(root string) (commit string, pushed bool, err error) {
 	if err != nil {
 		return head, false, nil
 	}
-	if _, on, ok := strings.Cut(out, "\n-"); ok {
-		on, _, _ = strings.Cut(on, "\n")
-		return on, true, nil
+	var shared []string
+	for line := range strings.Lines(out) {
+		if id, ok := strings.CutPrefix(line, "-"); ok {
+			shared = append(shared, strings.TrimSpace(id))
+		}
 	}
-	return head, out == "", nil
+	if len(shared) == 0 {
+		return head, out == "", nil
+	}
+	if len(shared) == 1 {
+		return shared[0], true, nil
+	}
+	fewest := math.MaxInt
+	for _, id := range shared[:min(len(shared), 20)] {
+		files, err := gitBytes(root, nil, nil, "diff-tree", "-r", "--name-only", "-z", id, head)
+		if n := bytes.Count(files, []byte{0}); err == nil && n < fewest {
+			commit, fewest = id, n
+		}
+	}
+	return cmp.Or(commit, shared[0]), true, nil
 }
 
-// CommittedHere reports whether commit was made in the clone at root, rather
-// than fetched, and not before since: git logs what moves a clone's HEAD.
-func CommittedHere(root, commit string, since time.Time) bool {
-	log, err := git(root, nil, "log", "--walk-reflogs", "--since="+since.UTC().Format(time.RFC3339), "--format=%H %gs", "HEAD")
-	return err == nil && strings.Contains("\n"+log, "\n"+commit+" commit")
+// CommittedHere reports whether HEAD has a commit that was made in the clone
+// at root since then, not fetched. Git logs what moves a clone's HEAD, and a
+// commit made here has the time of its entry. A merge that git made by itself,
+// such as in a pull, has nothing new.
+func CommittedHere(root string, since time.Time) bool {
+	log, _ := git(root, nil, "log", "--walk-reflogs", "--date=unix", "--since="+since.UTC().Format(time.RFC3339), "--format=%H HEAD@{%ct} %gd %gs", "HEAD")
+	return slices.ContainsFunc(strings.Split(log, "\n"), func(entry string) bool {
+		f := strings.SplitN(entry, " ", 4)
+		if len(f) < 4 || f[1] != f[2] || strings.Contains(f[3], ": Merge made by ") {
+			return false
+		}
+		_, err := git(root, nil, "merge-base", "--is-ancestor", f[0], "HEAD")
+		return err == nil
+	})
 }
 
 // remoteName is the remote of the current branch, else the only one there is,
@@ -451,23 +616,31 @@ func split(out []byte) []string {
 }
 
 func gitBytes(dir string, env []string, stdin io.Reader, args ...string) ([]byte, error) {
+	var out bytes.Buffer
+	if err := gitTo(&out, dir, env, stdin, args...); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func gitTo(out io.Writer, dir string, env []string, stdin io.Reader, args ...string) error {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin = stdin
+	cmd.Stdout = out
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
-	if err != nil {
+	if err := cmd.Run(); err != nil {
 		for args[0] == "-c" {
 			args = args[2:]
 		}
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			err = errors.New(msg)
 		}
-		return nil, fmt.Errorf("git %s: %w", args[0], err)
+		return fmt.Errorf("git %s: %w", args[0], err)
 	}
-	return out, nil
+	return nil
 }
 
 // withoutCredentials drops what could carry credentials from a remote URL:

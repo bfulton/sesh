@@ -2,10 +2,13 @@ package worktree
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -305,41 +308,67 @@ func TestBase(t *testing.T) {
 	commit(t, cloud, "three.txt")
 	check("a commit after that", cloud, last, "three.txt")
 
-	// Two pushed commits under one that isn't: the newer, with the older merged in.
+	// Two pushed commits under one that isn't: the one that less changed from.
 	t.Setenv("GIT_COMMITTER_DATE", time.Now().Add(time.Hour).Format(time.RFC3339))
-	run(t, src, "git", "commit", "-q", "--allow-empty", "-m", "older")
+	theirs := commit(t, src, "theirs 1.txt")
 	run(t, src, "git", "push", "-q", "origin", "main")
 	run(t, cloud, "git", "fetch", "-q", "github", "main")
 	check("someone else's push", cloud, last, "three.txt")
-	theirs := run(t, cloud, "git", "rev-parse", "github/main")
 	run(t, cloud, "git", "merge", "-q", "-m", "merge", "github/main")
-	check("a merge", cloud, theirs, "one.txt", "three.txt", "two.txt")
+	check("a merge of little", cloud, last, "theirs 1.txt", "three.txt")
+	for _, f := range []string{"theirs 2.txt", "theirs 3.txt", "theirs 4.txt"} {
+		theirs = commit(t, src, f)
+	}
+	run(t, src, "git", "push", "-q", "origin", "main")
+	run(t, cloud, "git", "fetch", "-q", "github", "main")
+	run(t, cloud, "git", "merge", "-q", "-m", "merge", "github/main")
+	check("a merge of much", cloud, theirs, "one.txt", "three.txt", "two.txt")
 }
 
+// What others committed earlier doesn't count, however it got here, and
+// neither does a merge of it that git made by itself.
 func TestCommittedHere(t *testing.T) {
+	before := time.Now().Add(-2 * time.Hour)
+	earlier := before.Add(time.Hour).Format(time.RFC3339)
+	t.Setenv("GIT_COMMITTER_DATE", earlier)
 	remote, src := setup(t)
-	before := time.Now().Add(-time.Hour)
-	first := run(t, src, "git", "rev-parse", "HEAD")
+	theirs := func(ref, file string) {
+		t.Helper()
+		t.Setenv("GIT_COMMITTER_DATE", earlier)
+		run(t, src, "git", "checkout", "-q", "-B", "theirs", "origin/main")
+		commit(t, src, file)
+		run(t, src, "git", "push", "-q", "origin", "theirs:"+ref)
+		t.Setenv("GIT_COMMITTER_DATE", "")
+	}
+	theirs("refs/pull/7/head", "pr.txt")
 	clone := filepath.Join(t.TempDir(), "clone")
 	run(t, src, "git", "clone", "-q", remote, clone)
-	if CommittedHere(clone, first, before) {
-		t.Error("a commit that the clone started with counts as made in it")
+	theirs("refs/heads/main", "main.txt")
+	for _, do := range []string{
+		"status", "checkout -q -B main origin/main", "fetch -q origin pull/7/head:pr-7", "checkout -q pr-7", "checkout -q main",
+		"merge -q pr-7", "reset -q --hard origin/main", "rebase -q pr-7", "reset -q --hard HEAD~1", "cherry-pick --ff pr-7",
+		"pull -q --no-rebase --no-edit", "reset -q --hard pr-7", "merge -q --no-edit origin/main", "stash",
+	} {
+		run(t, clone, append([]string{"git"}, strings.Fields(do)...)...)
+		if CommittedHere(clone, before) {
+			t.Errorf("after git %s, a commit counts as made here", do)
+		}
 	}
-	if !CommittedHere(src, first, before) || CommittedHere(src, first, time.Now().Add(time.Hour)) {
+	run(t, clone, "git", "reset", "-q", "--hard", "pr-7")
+	commit(t, clone, "ours.txt")
+	if !CommittedHere(clone, before) || CommittedHere(clone, time.Now().Add(time.Hour)) {
 		t.Error("the clone's own commit doesn't count, or does after its time")
 	}
-	theirs := commit(t, src, "theirs.txt")
-	run(t, src, "git", "push", "-q", "origin", "main")
-	run(t, clone, "git", "pull", "-q")
-	if CommittedHere(clone, theirs, before) {
-		t.Error("a commit that was pulled counts as made here")
+	since := time.Now()
+	for _, do := range []string{"commit -q --amend -m again", "pull -q --rebase origin main", "merge -q --no-edit pr-7"} {
+		run(t, clone, append([]string{"git"}, strings.Fields(do)...)...)
+		if !CommittedHere(clone, since) {
+			t.Errorf("after git %s, the clone's own commit doesn't count", do)
+		}
 	}
-	if ours := commit(t, clone, "ours.txt"); !CommittedHere(clone, ours, before) {
-		t.Error("a commit made after a pull doesn't count")
-	}
-	run(t, clone, "git", "commit", "-q", "--amend", "-m", "again")
-	if !CommittedHere(clone, run(t, clone, "git", "rev-parse", "HEAD"), before) {
-		t.Error("an amended commit doesn't count")
+	run(t, clone, "git", "checkout", "-q", "--detach", "origin/main")
+	if CommittedHere(clone, before) {
+		t.Error("a commit that HEAD doesn't have counts")
 	}
 }
 
@@ -474,6 +503,7 @@ func TestSwaps(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	write(t, src, ".gitattributes", "deep binary\n", 0o644)
 	write(t, src, "deep/a/b/c.txt", "c\n", 0o644)
 	write(t, src, "deep/a/d.txt", "d\n", 0o644)
 	link("src", "link")
@@ -615,13 +645,24 @@ func TestCaptureLFS(t *testing.T) {
 	if got := strings.Join(keys(c.Patches), ", "); got != ":(top)x.png, README.md, a [new] one.png, logo.png" || !bytes.Contains(c.Patches["logo.png"], []byte("+logo 2")) {
 		t.Errorf("changed: %s, with the logo:\n%s", got, c.Patches["logo.png"])
 	}
+
+	// What counts is the size of the content, not of its pointer.
+	defer func(size int64) { maxChanged = size }(maxChanged)
+	maxChanged = 1000
+	write(t, src, "logo.png", strings.Repeat("logo 3\n", 200), 0o755)
+	if c, err = Take(src); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(keys(c.Patches), ", "); got != ":(top)x.png, README.md, a [new] one.png" || strings.Join(c.LeftOut, ", ") != "logo.png" {
+		t.Errorf("changed %s, and left out %q", got, c.LeftOut)
+	}
 }
 
 // Of changed files too large for a save, the largest are left out, whether
 // they are new, changed or in a commit that isn't pushed, and so are
 // repositories inside this one.
 func TestCaptureLeavesOut(t *testing.T) {
-	defer func(size int64, n int) { maxChanged, maxLeftOut = size, n }(maxChanged, maxLeftOut)
+	defer func(size int64) { maxChanged = size }(maxChanged)
 	maxChanged = 1000
 	remote, src := setup(t)
 	fill := func(p string, n int) { t.Helper(); write(t, src, p, strings.Repeat("x", n), 0o644) }
@@ -635,11 +676,9 @@ func TestCaptureLeavesOut(t *testing.T) {
 	run(t, src, "git", "add", "-A")
 	run(t, src, "git", "commit", "-q", "-m", "not pushed")
 	fill("tracked.bin", 2000)
-	fill("new [1] *.bin", 2000)
-	for _, p := range []string{"modules/a/1", "modules/a/2", "modules/b/3", "modules/4"} {
-		fill(p, 400)
-	}
-	fill("new 1 .bin", 300)
+	fill("app/new [1] *.bin", 2000)
+	fill("app/new 1 .bin", 300)
+	write(t, src, "app/main.go", "beside a large file\n", 0o644)
 	write(t, src, "README.md", "small\n", 0o644)
 	os.Remove(filepath.Join(src, "src", "app.go"))
 	run(t, src, "git", "init", "-q", filepath.Join(src, "inner"))
@@ -653,10 +692,10 @@ func TestCaptureLeavesOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(c.LeftOut, ", "); got != "committed.bin, inner/, modules/, new [1] *.bin, tracked.bin" {
+	if got := strings.Join(c.LeftOut, ", "); got != "app/new [1] *.bin, committed.bin, inner/, tracked.bin" {
 		t.Errorf("left out: %s", got)
 	}
-	if got := strings.Join(keys(c.Patches), ", "); got != "README.md, new 1 .bin" || strings.Join(c.Deleted, ", ") != "src/app.go" {
+	if got := strings.Join(keys(c.Patches), ", "); got != "README.md, app/main.go, app/new 1 .bin" || strings.Join(c.Deleted, ", ") != "src/app.go" {
 		t.Errorf("changed %s, deleted %q", got, c.Deleted)
 	}
 	dst := filepath.Join(t.TempDir(), "dst")
@@ -664,10 +703,171 @@ func TestCaptureLeavesOut(t *testing.T) {
 	if err := Restore(dst, c.Base, "sesh-restore", c.Patches, c.Deleted); err != nil {
 		t.Fatal(err)
 	}
+}
 
-	maxLeftOut = 3
-	if _, err := Take(src); err == nil || !strings.Contains(err.Error(), ".gitignore") {
-		t.Errorf("with more to leave out than allowed: %v", err)
+// A small change in a large file, or in many files, is a small one.
+func TestCaptureMeasuresPatches(t *testing.T) {
+	defer func(size int64) { maxChanged = size }(maxChanged)
+	maxChanged = 10_000
+	remote, src := setup(t)
+	lines := func(n int, first string) string { return first + strings.Repeat("one line\n", n) }
+	for i := range 40 {
+		write(t, src, fmt.Sprintf("many/Zoë %d.txt", i), lines(100, "old name\n"), 0o644)
+	}
+	write(t, src, "large.txt", lines(2000, "old name\n"), 0o644)     // up to twice the limit
+	write(t, src, "too large.txt", lines(3000, "old name\n"), 0o644) // more
+	write(t, src, "all new.txt", strings.Repeat("one\n", 3000), 0o644)
+	write(t, src, "all new.bin", strings.Repeat("one\x00", 3000), 0o644)
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "files")
+	run(t, src, "git", "push", "-q", "origin", "main")
+
+	for i := range 40 {
+		write(t, src, fmt.Sprintf("many/Zoë %d.txt", i), lines(100, "new name\n"), 0o644)
+	}
+	write(t, src, "large.txt", lines(2000, "new name\n"), 0o644)
+	run(t, src, "git", "commit", "-q", "-a", "-m", "not pushed")
+	c, err := Take(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Patches) != 41 || len(c.LeftOut) != 0 {
+		t.Errorf("changed %d files, left out %q", len(c.Patches), c.LeftOut)
+	}
+	restored(t, remote, src, c)
+
+	write(t, src, "too large.txt", lines(3000, "new name\n"), 0o644)
+	write(t, src, "all new.txt", strings.Repeat("two\n", 3000), 0o644)
+	write(t, src, "all new.bin", strings.Repeat("two\x00", 3000), 0o644)
+	if c, err = Take(src); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(c.LeftOut, ", "); got != "all new.bin, all new.txt, too large.txt" || len(c.Patches) != 41 {
+		t.Errorf("changed %d files, left out %s", len(c.Patches), got)
+	}
+}
+
+func TestTooLarge(t *testing.T) {
+	const kB, MB = 1 << 10, 1 << 20
+	type files map[string]int64
+	many := func(n int, size int64, name func(i int) string) files {
+		f := files{}
+		for i := range n {
+			f[name(i)] = size
+		}
+		return f
+	}
+	in := func(folder string, folders int) func(int) string {
+		return func(i int) string { return fmt.Sprintf("%s/m%d/%d.js", folder, i%folders, i) }
+	}
+	source := files{"web/src/a/main.ts": 5 * kB, "web/src/b/large.ts": 100 * kB, "web/public/photo.jpg": 900 * kB, "web/package-lock.json": 400 * kB}
+	for _, c := range []struct {
+		what    string
+		add     []files
+		folders string // that aren't new
+		want    string
+	}{
+		{"what just fits", []files{{"a": 64 * MB}}, "", ""},
+		{"one large file in a new folder", []files{source, {"web/data/cache.db": 70 * MB}}, "", "web/data/cache.db"},
+		{"the largest of a few, by name if they are as large", []files{{"a": 30 * MB, "b/c": 30 * MB, "b/d": 30 * MB, "e": 31 * MB}}, "", "a e"},
+		{"many modules in a new app", []files{source, many(12000, 8*kB, in("web/node_modules", 400))}, "", "web/node_modules/"},
+		{"large files in many modules", []files{source, many(300, 400*kB, in("web/node_modules", 300))}, "", "web/node_modules/"},
+		{"many modules in an app that isn't new", []files{source, many(12000, 8*kB, in("web/node_modules", 400))}, "web web/src web/public", "web/node_modules/"},
+		{"those of two new apps", []files{source, many(3000, 31*kB, in("web/node_modules", 300)), many(3000, 31*kB, in("api/node_modules", 300)), {"api/main.go": 100 * kB}}, "",
+			"api/node_modules/ web/node_modules/"},
+		{"a picture in each of many new apps", []files{many(30, 5*MB, in("apps", 30)), many(300, 5*kB, func(i int) string { return fmt.Sprintf("apps/m%d/src/%d.go", i%30, i) })}, "",
+			"apps/m0/0.js apps/m1/1.js apps/m10/10.js apps/m11/11.js apps/m12/12.js apps/m13/13.js apps/m14/14.js apps/m15/15.js apps/m16/16.js apps/m17/17.js apps/m18/18.js apps/m19/19.js apps/m2/2.js apps/m20/20.js apps/m21/21.js apps/m22/22.js apps/m23/23.js apps/m24/24.js"},
+		{"very many files in an old folder", []files{source, many(5000, 30*kB, in("data/out", 1)), {"data/notes.txt": 5 * kB}}, "data data/out data/out/m0", "data/out/m0/"},
+		{"a few in each of very many old folders", []files{source, many(10000, 10*kB, in("lib", 5000))}, "lib web" + strings.Join(slices.Collect(maps.Keys(many(5000, 0, func(i int) string { return fmt.Sprintf(" lib/m%d", i) }))), ""), "lib/"},
+		{"very many files at the top", []files{many(5000, 30*kB, func(i int) string { return fmt.Sprint(i) })}, "", "error"},
+	} {
+		size := map[string]int64{}
+		for _, f := range c.add {
+			maps.Copy(size, f)
+		}
+		left := maps.Clone(size)
+		names, err := tooLarge(size, strings.Fields(c.folders))
+		slices.Sort(names)
+		got := strings.Join(names, " ")
+		if err != nil {
+			got = "error"
+		}
+		if got != c.want {
+			t.Errorf("%s: left out %d: %.300s", c.what, len(names), got)
+		}
+		if err == nil {
+			for _, name := range names {
+				maps.DeleteFunc(left, func(p string, _ int64) bool {
+					return p == name || strings.HasSuffix(name, "/") && strings.HasPrefix(p, name)
+				})
+			}
+			if n := sum(left); n > maxChanged {
+				t.Errorf("%s: %d MB are left", c.what, n>>20)
+			}
+		}
+	}
+
+	// Not a whole folder where it needn't be: what isn't new may be edited.
+	var old []string
+	photos := files{"img/index.html": 5 * kB}
+	for i := range 400 {
+		photos[fmt.Sprintf("img/%d/%d.jpg", i%40, i)] = 300 * kB
+		old = append(old, "img", fmt.Sprintf("img/%d", i%40))
+	}
+	nested := many(127, 513*kB, in("old/a/small", 1)) // all that fits
+	maps.Copy(nested, many(499, MB, func(i int) string { return fmt.Sprintf("old/a/%d", i) }))
+	maps.Copy(nested, many(500, MB, func(i int) string { return fmt.Sprintf("old/a/b/%d", i) }))
+	for _, c := range []struct {
+		what    string
+		size    files
+		folders []string
+		names   int
+		has     string
+	}{
+		{"photos in many old folders", photos, old, 182, "img/0/0.jpg"},
+		{"photos in a few new folders", many(300, 400*kB, in("web/public", 3)), nil, 137, "web/public/m0/0.js"},
+		{"as many in a folder as inside another", nested, []string{"old", "old/a", "old/a/b", "old/a/small"}, 500, "old/a/b/"},
+	} {
+		if names, err := tooLarge(c.size, c.folders); len(names) != c.names || !slices.Contains(names, c.has) || err != nil {
+			t.Errorf("%s: left out %d, %v", c.what, len(names), err)
+		}
+	}
+}
+
+// What was done in a submodule isn't saved, and the save says so.
+func TestCaptureNamesSubmodules(t *testing.T) {
+	remote, src := setup(t)
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file")
+	run(t, src, "git", "submodule", "--quiet", "add", remote, "sub")
+	run(t, src, "git", "commit", "-q", "-m", "a submodule")
+	run(t, src, "git", "push", "-q", "origin", "main")
+	if err := os.Symlink("sub", filepath.Join(src, "link")); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(src, "sub")
+	for _, s := range []struct {
+		what, leftOut string
+		do            func()
+	}{
+		{"as it was", "", func() {}},
+		{"a new file", "sub/", func() { write(t, sub, "new.txt", "new\n", 0o644) }},
+		{"a commit", "sub/", func() { commit(t, sub, "new.txt") }},
+		{"that commit in the project too", "sub/", func() { run(t, src, "git", "commit", "-q", "-m", "newer", "sub") }},
+		{"a changed file", "sub/", func() {
+			run(t, src, "git", "reset", "-q", "--hard", "origin/main")
+			run(t, sub, "git", "reset", "-q", "--hard", "HEAD~1")
+			write(t, sub, "README.md", "changed\n", 0o644)
+		}},
+		{"no submodule any more", "sub/", func() { run(t, src, "git", "rm", "-q", "--cached", "sub") }},
+	} {
+		s.do()
+		c, err := Take(src)
+		if err != nil {
+			t.Fatalf("%s: %v", s.what, err)
+		}
+		if got := strings.Join(c.LeftOut, " "); got != s.leftOut || c.Patches["link"] == nil || c.Patches["sub"] != nil {
+			t.Errorf("%s: left out %q, changed %v", s.what, got, keys(c.Patches))
+		}
 	}
 }
 

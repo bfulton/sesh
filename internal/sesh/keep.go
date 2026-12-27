@@ -1,6 +1,7 @@
 package sesh
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -73,10 +74,8 @@ func replaced(ctx context.Context, o SaveOptions, tok token.Token, a *archive.Ar
 	if o.Vault != nil {
 		e, err := o.Vault.Get(ctx, o.Store, o.SessionID)
 		switch {
-		case errors.Is(err, store.ErrNotFound):
-			return nil, false, nil
-		case errors.Is(err, vault.ErrDecrypt):
-			mine = false // a damaged entry doesn't say
+		case errors.Is(err, store.ErrNotFound), errors.Is(err, vault.ErrDecrypt):
+			mine = false // there can be a save without its entry, or with a damaged one
 		case err != nil:
 			return nil, false, fmt.Errorf("reading the session's catalog entry: %w", err)
 		default:
@@ -106,9 +105,8 @@ func lastSave(ctx context.Context, st store.Store, tok token.Token) (*archive.Ar
 // takeWorktree gives a the working copy in o.Dir, or kept that of the last
 // save, if there is none to take here. That is also so in a fresh clone,
 // where a cloud session goes on in a new container: what another device
-// hadn't committed stays, until there are changes here, or a commit. A pull
-// or a checkout is neither. It reports whether the working copy that the new
-// save gets is from here.
+// hadn't committed stays, until there is new work here. It reports whether
+// the working copy that the new save gets is from here.
 func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Archive, res *SaveResult) (ours bool, err error) {
 	// Another device may have saved the session since, and kept ours.
 	ours = last == nil || o.Last != nil && o.Last.Work == work(last)
@@ -116,9 +114,8 @@ func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Arc
 		res.Worktree = "no folder given"
 	} else if c, err := worktree.Take(o.Dir); err != nil {
 		res.Worktree = err.Error()
-	} else if !ours && len(last.Patches)+len(last.Manifest.Deleted) > 0 && len(c.Patches)+len(c.Deleted) == 0 &&
-		!worktree.CommittedHere(c.Root, c.Base, last.Manifest.SavedAt) {
-		res.Worktree = "no uncommitted changes here"
+	} else if !ours && len(last.Patches)+len(last.Manifest.Deleted) > 0 && !newWork(c, last) {
+		res.Worktree = "nothing new here"
 	} else {
 		a.Patches, res.Pushed = c.Patches, c.Pushed
 		setWorktree(&a.Manifest, archive.Manifest{Repo: c.Repo, Branch: c.Branch, Base: c.Base, Deleted: c.Deleted, LeftOut: c.LeftOut})
@@ -136,6 +133,39 @@ func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Arc
 	setWorktree(&kept.Manifest, last.Manifest)
 	res.Kept = true
 	return ours, nil
+}
+
+// newWork reports whether c has work that isn't in last, another device's
+// save: an edit, or a commit since. A pull or a checkout is neither, nor is an
+// edit that last has too: set-up can change the same file in every container.
+// If c is all that last has, the work goes on here, after a restore.
+func newWork(c *worktree.Capture, last *archive.Archive) bool {
+	isNew := func(p string) bool {
+		if patch, ok := c.Patches[p]; ok {
+			return !sameChange(patch, last.Patches[p])
+		}
+		return !slices.Contains(last.Manifest.Deleted, p)
+	}
+	all := append(sortedKeys(c.Patches), c.Deleted...)
+	if c.Base == last.Manifest.Base && len(all) == len(last.Patches)+len(last.Manifest.Deleted) && !slices.ContainsFunc(all, isNew) {
+		return true
+	}
+	return slices.ContainsFunc(c.Edited, isNew) || worktree.CommittedHere(c.Root, last.Manifest.SavedAt)
+}
+
+// sameChange reports whether two patches change a file in the same way. The
+// secrets in one may be replaced, but not in its headers, which have hashes of
+// the file before and after. Only they, and binary data, start with a letter.
+func sameChange(a, b []byte) bool {
+	headers := func(patch []byte) (h []byte) {
+		for line := range bytes.Lines(patch) {
+			if 'a' <= line[0] && line[0] <= 'z' {
+				h = append(h, line...)
+			}
+		}
+		return h
+	}
+	return bytes.Equal(headers(a), headers(b))
 }
 
 // setWorktree gives m the working copy that from describes.

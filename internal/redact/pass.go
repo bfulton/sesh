@@ -90,12 +90,13 @@ func (p *Pass) Skip(w string) bool {
 // Clean implements Windows.
 func (p *Pass) Clean(w string) { p.cache.addClean(hash('t', w)) }
 
-// Text redacts a text file. Binary files are left as they are.
+// Text redacts a text file. A binary one is left as it is, but text can have
+// zero bytes too, such as a log that was emptied while a program wrote to it.
 func (p *Pass) Text(name string, data []byte) ([]byte, error) {
-	if bytes.Contains(data, []byte{0}) {
-		return data, nil
-	}
 	if !utf8.Valid(data) {
+		if bytes.Contains(data, []byte{0}) {
+			return data, nil
+		}
 		return bytewise(name, data, p.Text)
 	}
 	return p.cached(name, hash('T', string(data)), data, func() ([]byte, int, error) {
