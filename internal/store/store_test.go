@@ -5,8 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -60,6 +63,82 @@ func Exercise(t *testing.T, s Store) {
 
 func TestDir(t *testing.T) {
 	Exercise(t, &Dir{Root: t.TempDir()})
+	// The folder can be a link, such as to a bigger disk.
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), link); err != nil {
+		t.Skip(err)
+	}
+	Exercise(t, &Dir{Root: link})
+}
+
+// What answers in place of a sesh server, such as the login page of a proxy in
+// front of it, isn't taken for one: a save would look done.
+func TestRemoteAnsweredByAnother(t *testing.T) {
+	answer := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case answer == "a redirect" && r.URL.Path != "/login":
+			http.Redirect(w, r, "/login", http.StatusFound)
+		case answer != "nothing":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			io.WriteString(w, "<html>\nSign in\n</html>\n")
+		}
+	}))
+	defer srv.Close()
+	s, err := NewRemote(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	for a, want := range map[string]string{
+		"a page":     "no sesh server answers there",
+		"a redirect": "302 Found to " + srv.URL + ": use the address where the server itself answers",
+	} {
+		answer = a
+		_, getErr := s.Get(ctx, name)
+		_, listErr := s.List(ctx, "v1/c/aa/")
+		for what, err := range map[string]error{"Put": s.Put(ctx, name, []byte("x")), "Get": getErr, "List": listErr} {
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s answered by %s: %v, want %q", what, a, err, want)
+			}
+		}
+	}
+	answer = "nothing" // with status 200
+	if err := s.Put(ctx, name, []byte("x")); err == nil {
+		t.Error("Put answered by nothing succeeded")
+	}
+}
+
+// Anyone may read an archive, and its server can be that of whoever shared it,
+// so that request goes without the vault's token.
+func TestRemoteToken(t *testing.T) {
+	with := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		with[r.Method+" "+r.URL.Path] = r.Header.Get("Authorization") == "Bearer token"
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+	s, err := NewRemote(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Token = "token"
+	ctx := t.Context()
+	_, err1 := s.Get(ctx, name)
+	_, err2 := s.Get(ctx, "v1/c/aa/1")
+	_, err3 := s.List(ctx, "v1/c/aa/")
+	if err := errors.Join(s.Put(ctx, name, nil), err1, err2, err3); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"PUT /v1/o/" + name: true, "GET /v1/o/" + name: false, "GET /v1/o/v1/c/aa/1": true, "GET /v1/list": true}
+	if !reflect.DeepEqual(with, want) {
+		t.Errorf("requests with the token: %v, want %v", with, want)
+	}
+	if s.Client.Timeout != 0 {
+		t.Errorf("a request ends after %v, however large the archive", s.Client.Timeout)
+	}
 }
 
 func TestS3(t *testing.T) {
@@ -78,6 +157,70 @@ func TestS3(t *testing.T) {
 	Exercise(t, &S3{Client: client, Bucket: "sesh-test", Prefix: "team"})
 	if _, err := backend.HeadObject("sesh-test", "team/"+name); err != nil {
 		t.Errorf("object not at expected key: %v", err)
+	}
+}
+
+// S3 lists 1,000 objects at a time. List returns them all.
+func TestS3ListsEveryPage(t *testing.T) {
+	backend := s3mem.New()
+	fake := gofakes3.New(backend).Server()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if q := r.URL.Query(); q.Has("list-type") {
+			q.Set("max-keys", "2")
+			r.URL.RawQuery = q.Encode()
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	if err := backend.CreateBucket("sesh-test"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewS3("sesh-test", "team", S3Config{AccessKeyID: "id", SecretAccessKey: "secret", Endpoint: srv.URL, PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 5 {
+		if err := s.Put(t.Context(), fmt.Sprintf("v1/c/aa/%d", i), []byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := s.List(t.Context(), "v1/c/aa/"); err != nil || len(got) != 5 {
+		t.Errorf("List = %v, %v; want 5 names", got, err)
+	}
+}
+
+// Every request names the account that must own the bucket, and temporary
+// credentials go with their token.
+func TestS3RequestsNameTheOwner(t *testing.T) {
+	backend := s3mem.New()
+	fake := gofakes3.New(backend).Server()
+	asked := map[string]bool{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		what := r.Method
+		if r.URL.Query().Has("list-type") {
+			what = "LIST"
+		}
+		asked[what] = true
+		if owner := r.Header.Get("X-Amz-Expected-Bucket-Owner"); owner != "123456789012" {
+			t.Errorf("%s names the owner %q", what, owner)
+		}
+		if r.Header.Get("X-Amz-Security-Token") != "session" {
+			t.Errorf("%s goes without the session token", what)
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	if err := backend.CreateBucket("sesh-test"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewS3("sesh-test", "team", S3Config{AccessKeyID: "id", SecretAccessKey: "secret", SessionToken: "session",
+		AccountID: "123456789012", Endpoint: srv.URL, PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	Exercise(t, s)
+	if len(asked) != 3 {
+		t.Errorf("asked %v", asked)
 	}
 }
 

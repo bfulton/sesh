@@ -31,9 +31,11 @@ import (
 //	<vault>/key       the vault key
 //	<vault>/tokens/   share tokens for sessions saved without a vault
 //	<vault>/cache/    per store, decrypted sessions (this device only)
-//	<vault>/state/    per store, each session's last save, for sync
 //	<vault>/scanned/  per session, hashes of content already scanned for
 //	                  secrets, and redacted copies of what held secrets
+//	state/            per store and vault, this device's last save of each
+//	                  session, for sync. Not in the vault's folder, which is
+//	                  copied to other devices
 //	hook-status.json, save.lock, pending/  the plugin's hook, for every vault
 //
 // The vault is SESH_VAULT, else "default". SESH_STORE, SESH_KEY, SESH_REDACT
@@ -80,8 +82,8 @@ func vaultArg() string {
 var validVault = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 // reservedNames can't name a vault: they are folders of ~/.sesh that sesh
-// serve, the plugin's hook and its launcher use.
-var reservedNames = []string{"pending", "plugin", "server"}
+// serve, sync, the plugin's hook and its launcher use.
+var reservedNames = []string{"pending", "plugin", "server", "state"}
 
 func checkVaultName(name string) error {
 	if !validVault.MatchString(name) {
@@ -295,6 +297,14 @@ func openStore(ctx context.Context) (store.Store, error) {
 	if r, ok := st.(*store.Remote); ok {
 		if v, _ := loadVault(); v != nil {
 			r.Token = v.ServerToken()
+		}
+	}
+	// Where this device has saved before, an empty folder is most likely one
+	// whose disk isn't mounted, which would hide what is saved there now.
+	if d, ok := st.(*store.Dir); ok {
+		if _, err := os.Stat(filepath.Join(d.Root, "v1")); err != nil && loadState(statePath()).any() {
+			return nil, fmt.Errorf("the storage folder is gone, or empty: %w. If its disk isn't mounted, mount it; "+
+				"to start again there, run sesh init -store %s%s", err, storeURL(), vaultArg())
 		}
 	}
 	return st, nil

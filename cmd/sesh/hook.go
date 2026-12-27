@@ -131,6 +131,14 @@ func hookSkill(ev hookInput) (cmd, output string) {
 	if err := checkVault(); err != nil {
 		return cmd, fmt.Sprintf("sesh: %v\n", err)
 	}
+	// An argument can mean another session or vault than these act on.
+	if rest != "" && (cmd == "save" || cmd == "status" || cmd == "list") {
+		msg := fmt.Sprintf("sesh: /sesh %s takes no argument %q", cmd, rest)
+		if cmd == "save" {
+			msg += ": it saves this session. To save another one, run sesh save -session ID in a terminal"
+		}
+		return cmd, msg + "\n"
+	}
 	var b strings.Builder
 	var err error
 	switch cmd {
@@ -256,7 +264,7 @@ func hookKeep(ctx context.Context, ev hookInput) string {
 	// The next turn's save waits for this one.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	res, err := save(ctx, sesh.SaveOptions{
+	res, err := save(ctx, statePath(), sesh.SaveOptions{
 		SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
 		Vault: v, ScanBudget: hookScanBudget,
 	})
@@ -296,7 +304,7 @@ func statusText() string {
 		fmt.Fprintf(&b, "last hook run: %s\n", strings.TrimSpace(string(data)))
 	}
 	var failed []string
-	for id, s := range loadState() {
+	for id, s := range loadState(statePath()) {
 		if _, err := os.Stat(s.Path); s.Failed != "" && err == nil {
 			failed = append(failed, fmt.Sprintf("  %s  %s\n", id[:min(8, len(id))], s.Failed))
 		}

@@ -163,7 +163,8 @@ func (d *Dir) List(_ context.Context, prefix string) ([]string, error) {
 		return nil, err
 	}
 	var names []string
-	err := filepath.WalkDir(d.Root, func(p string, e fs.DirEntry, err error) error {
+	// Unlike filepath.WalkDir, this follows a root that is a symbolic link.
+	err := fs.WalkDir(os.DirFS(d.Root), ".", func(name string, e fs.DirEntry, err error) error {
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil
@@ -173,11 +174,6 @@ func (d *Dir) List(_ context.Context, prefix string) ([]string, error) {
 		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			return nil
 		}
-		rel, err := filepath.Rel(d.Root, p)
-		if err != nil {
-			return err
-		}
-		name := filepath.ToSlash(rel)
 		if strings.HasPrefix(name, prefix) && CheckName(name) == nil {
 			names = append(names, name)
 		}

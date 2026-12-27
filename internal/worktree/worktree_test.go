@@ -724,3 +724,32 @@ func TestWithoutCredentials(t *testing.T) {
 		}
 	}
 }
+
+// What a capture notes of the remote has no credentials.
+func TestCaptureWithoutCredentials(t *testing.T) {
+	_, src := setup(t)
+	run(t, src, "git", "remote", "set-url", "origin", "https://user:not-a-secret@example.com/r.git")
+	if c, err := Take(src); err != nil || c.Repo != "https://example.com/r.git" {
+		t.Errorf("repo %q, %v", c.Repo, err)
+	}
+}
+
+// A clone made before the base was pushed fetches it.
+func TestRestoreFetchesBase(t *testing.T) {
+	remote, src := setup(t)
+	dst := filepath.Join(t.TempDir(), "dst")
+	run(t, filepath.Dir(dst), "git", "clone", "-q", remote, dst)
+	write(t, src, "later.txt", "later\n", 0o644)
+	run(t, src, "git", "add", "-A")
+	run(t, src, "git", "commit", "-q", "-m", "later")
+	run(t, src, "git", "push", "-q", "origin", "main")
+	write(t, src, "README.md", "changed\n", 0o644)
+	c, err := Take(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(dst, c.Base, "sesh-restore", c.Patches, c.Deleted); err != nil {
+		t.Fatal(err)
+	}
+	diffSnapshots(t, snapshot(t, src), snapshot(t, dst))
+}

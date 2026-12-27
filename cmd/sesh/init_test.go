@@ -29,21 +29,22 @@ func setupHome(t *testing.T) (home string) {
 	return home
 }
 
-// seshServer starts a sesh server and returns its URL.
-func seshServer(t *testing.T) string {
+// seshServer starts a sesh server and returns its URL and folder.
+func seshServer(t *testing.T) (url, dir string) {
 	t.Helper()
-	s, err := server.New(t.TempDir())
+	dir = t.TempDir()
+	s, err := server.New(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") == "" {
+		if r.Header.Get("Authorization") == "" && !strings.HasPrefix(r.URL.Path, "/v1/o/v1/s/") {
 			t.Errorf("%s %s without the vault's token", r.Method, r.URL)
 		}
 		s.ServeHTTP(w, r)
 	}))
 	t.Cleanup(srv.Close)
-	return srv.URL
+	return srv.URL, dir
 }
 
 func mustInit(t *testing.T, args ...string) (stdout string) {
@@ -233,7 +234,7 @@ func TestInitStoreSettings(t *testing.T) {
 		t.Errorf("a refused init changed the store to %s", storeURL())
 	}
 
-	srv := seshServer(t)
+	srv, _ := seshServer(t)
 	out := mustInit(t, "-store", srv)
 	if !strings.Contains(out, "they stay in s3://mine/x;") || !strings.Contains(out, "sesh sync saves every session") {
 		t.Errorf("init of another store doesn't say where the sessions are:\n%s", out)
@@ -250,6 +251,16 @@ func TestInitStoreSettings(t *testing.T) {
 	}
 	if out := mustInit(t, "-aws", "aws-bucket"); !strings.Contains(out, "SESH_AWS_ENDPOINT_URL_S3 is set, and overrides the vault's aws_endpoint_url_s3.") {
 		t.Errorf("no note of the endpoint:\n%s", out)
+	}
+}
+
+// An s3 store gets every setting.
+func TestS3Config(t *testing.T) {
+	got := s3Config(func(key string) string { return key })
+	want := store.S3Config{AccessKeyID: "aws_access_key_id", SecretAccessKey: "aws_secret_access_key", SessionToken: "aws_session_token",
+		Region: "aws_region", Endpoint: "aws_endpoint_url_s3", PathStyle: true, AccountID: "aws_account_id"}
+	if got != want {
+		t.Errorf("s3Config = %+v", got)
 	}
 }
 
@@ -390,8 +401,15 @@ func TestInitKeepsTheKey(t *testing.T) {
 	os.WriteFile(keyPath(), key, 0o600)
 
 	other, _ := token.New()
-	if _, _, err := runCmd(t, "init", "-key", other.String()); err == nil || !strings.Contains(err.Error(), keyPath()+" holds a different vault key") {
-		t.Errorf("init -key with another key in place: %v", err)
+	for _, c := range []struct {
+		args []string
+		name bool // whether another name for the vault helps
+	}{{[]string{"-store", store.FileURL(t.TempDir())}, true}, {[]string{"-aws", "my-bucket"}, false}} {
+		_, _, err := runCmd(t, append([]string{"init", "-key", other.String()}, c.args...)...)
+		if err == nil || !strings.Contains(err.Error(), keyPath()+" holds a different vault key: move the folder "+vaultDir()+" away first, and keep it") ||
+			strings.Contains(err.Error(), "give this vault another name") != c.name {
+			t.Errorf("init %v with another key in place: %v", c.args, err)
+		}
 	}
 
 	// SESH_KEY's key is kept too, except in place of another.
@@ -436,7 +454,8 @@ func TestInitDefaultStore(t *testing.T) {
 	if got, want := st.(*store.Dir).Root, filepath.Join(odd, "default", "store"); got != want {
 		t.Errorf("the default store is %s, want %s", got, want)
 	}
-	mustInit(t, "-store", seshServer(t))
+	srv, _ := seshServer(t)
+	mustInit(t, "-store", srv)
 	if out := mustInit(t); !strings.Contains(out, "copy the folder "+vaultDir()) || !strings.Contains(out, "move it away first") ||
 		!strings.Contains(out, "run sesh env in your own terminal") {
 		t.Errorf("init with a sesh server printed:\n%s", out)
@@ -464,5 +483,24 @@ func TestWritePrivate(t *testing.T) {
 	}
 	if b, err := os.ReadFile(p); string(b) != "one" {
 		t.Errorf("%q %v", b, err)
+	}
+}
+
+// Sessions copied to a sesh server show there before anything is saved, since
+// sesh init has made the vault's place the vault's own.
+func TestMoveToServer(t *testing.T) {
+	home, write := syncHome(t)
+	write("aaaaaaaa-1", "First question")
+	if _, _, err := runCmd(t, "sync"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SESH_STORE", "")
+	url, dir := seshServer(t)
+	mustInit(t, "-store", url)
+	if err := os.CopyFS(filepath.Join(dir, "objects"), os.DirFS(filepath.Join(home, "store"))); err != nil {
+		t.Fatal(err)
+	}
+	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "First question") {
+		t.Errorf("list after the move: %v\n%s", err, out)
 	}
 }

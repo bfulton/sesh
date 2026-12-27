@@ -504,3 +504,36 @@ func TestSaveMergesRedacted(t *testing.T) {
 		t.Errorf("%d secrets replaced:\n%s", res.Redacted, a.Transcript)
 	}
 }
+
+// Work that only deletes files is work too: a save in a new container keeps it.
+func TestSaveKeepsDeletions(t *testing.T) {
+	v, st := testVault(t)
+	clone := repo(t)
+	src := clone()
+	os.Remove(filepath.Join(src, "app.txt"))
+	newDevice(t, st, v, src).save(said("u1 one"))
+	if res, a := newDevice(t, st, v, clone()).save(said("u1 one", "u2 two")); !res.Kept || strings.Join(a.Manifest.Deleted, " ") != "app.txt" {
+		t.Errorf("in a new container: kept %v, deleted %v", res.Kept, a.Manifest.Deleted)
+	}
+}
+
+// A restored copy finds the tool outputs that only the last save had.
+func TestRestoreFindsKeptOutputs(t *testing.T) {
+	v, st := testVault(t)
+	d := newDevice(t, st, v, "")
+	d.write("s/tool-results/one.txt", "the output")
+	first := `{"type":"user","uuid":"u1","message":{"role":"user","content":"Output saved to: ` + filepath.Join(d.home, "s", "tool-results", "one.txt") + `"}}` + "\n"
+	d.save(first)
+	os.RemoveAll(filepath.Join(d.home, "s")) // as in a new container, in the same place
+	d.o.Last = nil
+	res, _ := d.save(first + said("u2 two"))
+	back, err := Restore(context.Background(), RestoreOptions{Store: st, Token: res.Token, Dir: t.TempDir(), Native: true, Home: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, _ := os.ReadFile(back.NativePath)
+	want := filepath.Join(strings.TrimSuffix(back.NativePath, ".jsonl"), "tool-results", "one.txt")
+	if _, err := os.Stat(want); err != nil || !strings.Contains(string(native), want) {
+		t.Errorf("the copy doesn't name its output %s: %v\n%s", want, err, native)
+	}
+}

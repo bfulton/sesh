@@ -3,10 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -36,14 +38,27 @@ func (s sessionState) saved(cur sessionState) bool {
 	return s.Failed == "" && s.Path == cur.Path && s.Size == cur.Size && s.ModTime == cur.ModTime
 }
 
-func statePath() string { return filepath.Join(vaultDir(), "state", storeID()+".json") }
+// statePath is the file of this device's notes on its saves in the current
+// store. A save works it out with the store: sesh init can change the vault's
+// storage before the save ends.
+func statePath() string { return filepath.Join(seshHome(), "state", storeID()+".json") }
 
-func loadState() syncState {
+func loadState(notes string) syncState {
 	st := syncState{}
-	if data, err := os.ReadFile(statePath()); err == nil {
+	if data, err := os.ReadFile(notes); err == nil {
 		json.Unmarshal(data, &st)
 	}
 	return st
+}
+
+// any reports whether this device saved anything there.
+func (st syncState) any() bool {
+	for _, s := range st {
+		if s.Last != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // stamp describes a transcript as it is now.
@@ -58,11 +73,11 @@ func stamp(path string) (sessionState, bool) {
 // transcriptID is the session id a transcript's file is named by.
 func transcriptID(path string) string { return strings.TrimSuffix(filepath.Base(path), ".jsonl") }
 
-// noteSave records how the save of a transcript went. s describes the
-// transcript as it was before the save read it, so that what was added to
-// it meanwhile counts as a change.
-func noteSave(s sessionState, res *sesh.SaveResult, saveErr error) {
-	st := loadState()
+// noteSave records in the file notes how the save of a transcript went. s
+// describes the transcript as it was before the save read it, so that what
+// was added to it meanwhile counts as a change.
+func noteSave(notes string, s sessionState, res *sesh.SaveResult, saveErr error) {
+	st := loadState(notes)
 	if saveErr != nil {
 		s.Failed = now().UTC().Format(time.RFC3339) + "  " + saveErr.Error()
 		s.Last = st[transcriptID(s.Path)].Last
@@ -72,7 +87,7 @@ func noteSave(s sessionState, res *sesh.SaveResult, saveErr error) {
 	st[transcriptID(s.Path)] = s
 	data, err := json.MarshalIndent(st, "", " ")
 	if err == nil {
-		err = writePrivate(statePath(), data)
+		err = writePrivate(notes, data)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "sesh: the next sync will save the session again:", err)
@@ -129,22 +144,24 @@ func cmdSync(args []string) error {
 	if err := noArgs(fs); err != nil {
 		return err
 	}
-	n, err := syncOnce(context.Background(), *quiet)
+	n, err := syncOnce(context.Background(), *quiet, true)
 	if err == nil && !*quiet {
 		fmt.Printf("sesh: %d sessions saved\n", n)
 	}
 	return err
 }
 
-// syncOnce saves every local session whose transcript changed. Only the
-// conversation is saved: a session's working copy belongs to the moment it
-// ran, so it is captured by the plugin's hook while the session is live, and
-// stays as it was in what sync saves.
-func syncOnce(ctx context.Context, quiet bool) (int, error) {
+// syncOnce saves every local session whose transcript changed since this
+// device saved it and, with check, those that the storage no longer has. Only
+// the conversation is saved: a session's working copy belongs to the moment
+// it ran, so it is captured by the plugin's hook while the session is live,
+// and stays as it was in what sync saves.
+func syncOnce(ctx context.Context, quiet, check bool) (int, error) {
 	v, err := requireVault()
 	if err != nil {
 		return 0, err
 	}
+	notes := statePath()
 	st, err := openStore(ctx)
 	if err != nil {
 		return 0, err
@@ -153,15 +170,26 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	state := loadState()
+	state := loadState(notes)
+	// Emptied storage, or a disk that was away, lacks what the notes say it
+	// has. It's listed after they are read, so that a save made in between
+	// doesn't look lost. If it can't be listed, the notes decide.
+	there, err := []string(nil), errors.New("not listed")
+	if check {
+		there, err = st.List(ctx, v.CatalogPrefix())
+	}
+	listed := err == nil
 	saved := 0
 	var failures []string
 	for _, p := range paths {
 		id := transcriptID(p)
-		if cur, ok := stamp(p); !ok || cur.Size == 0 || state[id].saved(cur) {
+		cur, ok := stamp(p)
+		noted := state[id].saved(cur)
+		lost := noted && listed && !slices.Contains(there, v.EntryName(id))
+		if !ok || cur.Size == 0 || noted && !lost {
 			continue
 		}
-		res, err := syncSession(ctx, st, v, p)
+		res, err := syncSession(ctx, st, notes, v, p, lost)
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v", id, err))
 			continue
@@ -181,16 +209,17 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 }
 
 // syncSession saves the conversation of the session in path, unless the
-// plugin's hook saved it while this waited its turn.
-func syncSession(ctx context.Context, st store.Store, v *vault.Vault, path string) (*sesh.SaveResult, error) {
+// plugin's hook saved it while this waited its turn. A lost one isn't in the
+// storage, whatever the notes say.
+func syncSession(ctx context.Context, st store.Store, notes string, v *vault.Vault, path string, lost bool) (*sesh.SaveResult, error) {
 	ctx, unlock := lockSaves(ctx)
 	defer unlock()
 	id := transcriptID(path)
 	cur, ok := stamp(path)
-	if !ok || loadState()[id].saved(cur) {
+	if !ok || !lost && loadState(notes)[id].saved(cur) {
 		return nil, nil
 	}
-	return save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: path, SkipWorktree: true, Vault: v})
+	return save(ctx, notes, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: path, SkipWorktree: true, Vault: v})
 }
 
 func cmdWatch(args []string) error {
@@ -201,12 +230,19 @@ func cmdWatch(args []string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "sesh: saving changed sessions every %s\n", *every)
-	for {
-		if n, err := syncOnce(context.Background(), true); err != nil {
+	watch(context.Background(), *every)
+	return nil
+}
+
+// watch syncs until ctx is done. Only its first pass looks for sessions that
+// the storage lost.
+func watch(ctx context.Context, every time.Duration) {
+	for first := true; ctx.Err() == nil; first = false {
+		if n, err := syncOnce(ctx, true, first); err != nil {
 			fmt.Fprintln(os.Stderr, "sesh:", err)
 		} else if n > 0 {
 			fmt.Fprintf(os.Stderr, "sesh: %s saved %d sessions\n", time.Now().Format("15:04:05"), n)
 		}
-		time.Sleep(*every)
+		time.Sleep(every)
 	}
 }

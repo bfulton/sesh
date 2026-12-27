@@ -249,6 +249,11 @@ func TestMCPStoreDown(t *testing.T) {
 	if asked != 1 {
 		t.Errorf("three calls asked the store %d times", asked)
 	}
+	var out strings.Builder
+	in := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}`
+	if err := mcp.serve(strings.NewReader(in), &out); err != nil || !strings.Contains(out.String(), "the store couldn't be reached") {
+		t.Errorf("list_sessions doesn't say that the store is down: %v\n%s", err, &out)
+	}
 	// A server that starts while the store is down counts the minute from the
 	// end of its attempt.
 	fresh := &mcpServer{}

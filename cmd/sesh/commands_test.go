@@ -166,7 +166,7 @@ func TestReservedVaultNames(t *testing.T) {
 	t.Setenv("SESH_KEY", "")
 	claudeEnv(t, false, false)
 	p, _ := pendingPath("some-session")
-	for _, dir := range []string{filepath.Base(filepath.Dir(p)), "plugin", "server"} {
+	for _, dir := range []string{filepath.Base(filepath.Dir(p)), filepath.Base(filepath.Dir(statePath())), "plugin", "server"} {
 		if _, _, err := runCmd(t, "init", dir); err == nil || !strings.Contains(err.Error(), "choose another") {
 			t.Errorf("init %s: %v, want a refusal", dir, err)
 		}

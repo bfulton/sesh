@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bfulton/sesh/internal/sesh"
@@ -136,6 +139,13 @@ func TestHookSkill(t *testing.T) {
 	if out := sesh("key"); !strings.Contains(out, "isn't one of them") || strings.Contains(out, key.String()) {
 		t.Errorf("key: %q, want a refusal", out)
 	}
+	// The share token that /sesh save shows would be of another session than
+	// the one it names.
+	for _, args := range []string{"save abcdef12", "save -session abcdef12", "status work", "list 5"} {
+		if out := sesh(args); !strings.Contains(out, "takes no argument") || strings.Contains(out, "saved ") || strings.Count(out, "\n") > 3 {
+			t.Errorf("%s: %q, want a refusal", args, out)
+		}
+	}
 	if out := sesh("save"); !strings.Contains(out, "nothing to save yet") {
 		t.Errorf("save before the transcript exists: %q", out)
 	}
@@ -232,5 +242,88 @@ func TestHookInvalidVault(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(home, "My Vault")); err == nil {
 		t.Error("a hook made the folder of an invalid vault")
+	}
+}
+
+// gitIn makes a repository in dir, with one commit and an uncommitted file.
+func gitIn(t *testing.T, dir string) string {
+	t.Helper()
+	os.MkdirAll(dir, 0o700)
+	for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", "start"}} {
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	os.WriteFile(filepath.Join(dir, "notes.md"), []byte("notes\n"), 0o600)
+	return dir
+}
+
+// As Claude Code runs it, a hook hands the save to a process of its own and
+// returns at once. That process takes its turn like every other save.
+func TestHookDetaches(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no detached saves")
+	}
+	home, write := syncHome(t)
+	repo := gitIn(t, filepath.Join(home, "repo"))
+	ev, _ := json.Marshal(hookInput{Event: "Stop", SessionID: "aaaaaaaa-1", TranscriptPath: write("aaaaaaaa-1", "Write the notes"), Cwd: repo})
+	_, unlock := lockSaves(t.Context()) // another save is running
+	done := make(chan error, 1)
+	go func() { done <- cmdHook(strings.NewReader(string(ev)), &strings.Builder{}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("the turn waits for the save")
+	}
+	status := filepath.Join(seshHome(), "hook-status.json")
+	time.Sleep(300 * time.Millisecond)
+	if b, err := os.ReadFile(status); err == nil {
+		t.Errorf("the hook's save didn't wait its turn: %s", b)
+	}
+	unlock()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if b, err := os.ReadFile(status); err == nil && len(b) > 0 {
+			if !strings.Contains(string(b), "sesh saved 1 messages, 1 changed") {
+				t.Errorf("the detached save: %s", b)
+			}
+			return
+		}
+	}
+	t.Error("the hook saved nothing")
+}
+
+// /sesh save saves the session it runs in with its folder's uncommitted work.
+func TestSkillSaveTakesWorkingCopy(t *testing.T) {
+	home, write := syncHome(t)
+	repo := gitIn(t, filepath.Join(home, "repo"))
+	out := skill(t, hookInput{SessionID: "aaaaaaaa-1", TranscriptPath: write("aaaaaaaa-1", "Write the notes"), Cwd: repo,
+		CommandName: skillName, CommandArgs: "save"})
+	if !strings.Contains(out, ", 1 changed") {
+		t.Errorf("/sesh save: %s", out)
+	}
+}
+
+// Only redact=off saves secrets as they are.
+func TestRedactSetting(t *testing.T) {
+	fake := "ghp_" + strings.Repeat("aB3dE5gH7j", 4)[:36] // made at run time
+	for value, kept := range map[string]bool{"": false, "on": false, "off": true} {
+		home, write := syncHome(t)
+		t.Setenv("SESH_REDACT", value)
+		_, stderr, err := runCmd(t, "save", "-transcript", write("aaaaaaaa-1", "token "+fake))
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(home, "history.txt")
+		if _, _, err := runCmd(t, "restore", "-dir", home, "-o", file, "aaaaaaaa"); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(file)
+		if !strings.Contains(string(b), "token ") || strings.Contains(string(b), fake) != kept || strings.Contains(stderr, "replaced by a placeholder") == kept {
+			t.Errorf("SESH_REDACT=%q: secret saved %v, want %v; save says %q", value, !kept, kept, stderr)
+		}
 	}
 }

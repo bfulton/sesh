@@ -30,8 +30,9 @@ func cmdServe(args []string) error {
 		Addr:              *addr,
 		Handler:           srv,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       5 * time.Minute,
-		WriteTimeout:      5 * time.Minute,
+		ReadTimeout:       time.Hour, // for a large archive on a slow connection
+		WriteTimeout:      time.Hour,
+		IdleTimeout:       2 * time.Minute,
 	}
 	return hs.ListenAndServe()
 }

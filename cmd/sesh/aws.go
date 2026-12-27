@@ -292,9 +292,12 @@ var validPrefix = regexp.MustCompile(`^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$`)
 type awsTarget struct {
 	bucket string
 	keys   string // the key prefix: the given prefix, then the vault name
+	given  string // the given prefix, if the vault name was added to it
 }
 
-func parseAWSTarget(arg, vault string) (awsTarget, error) {
+// parseAWSTarget returns where sesh init -aws arg puts the vault, whose store
+// so far is current.
+func parseAWSTarget(arg, vault, current string) (awsTarget, error) {
 	bucket, prefix, _ := strings.Cut(strings.TrimPrefix(arg, "s3://"), "/")
 	prefix = strings.Trim(prefix, "/")
 	if !validBucket.MatchString(bucket) {
@@ -303,17 +306,18 @@ func parseAWSTarget(arg, vault string) (awsTarget, error) {
 	if prefix != "" && (!validPrefix.MatchString(prefix) || strings.Contains("/"+prefix+"/", "/./") || strings.Contains("/"+prefix+"/", "/../")) {
 		return awsTarget{}, fmt.Errorf("prefix %q: use letters, digits, ., - and _, in parts separated by /", prefix)
 	}
-	// The vault's own place, as sesh status shows it, has its name already.
-	keys := prefix
-	if !strings.HasSuffix("/"+prefix, "/"+vault) {
-		keys = strings.TrimPrefix(prefix+"/"+vault, "/")
+	// The vault's own place, as sesh status shows it, has its name already, or
+	// the name it had before its folder was renamed.
+	keys, given := prefix, ""
+	if !strings.HasSuffix("/"+prefix, "/"+vault) && current != "s3://"+bucket+"/"+prefix {
+		keys, given = strings.TrimPrefix(prefix+"/"+vault, "/"), prefix
 	}
 	// The user of a vault at PREFIX may use the keys under PREFIX/v1, where a
 	// vault keeps its objects, so no other vault goes there.
 	if strings.Contains("/"+keys+"/", "/v1/") {
 		return awsTarget{}, errors.New("neither the vault nor a part of the prefix can be named v1: a vault keeps its objects under that name")
 	}
-	return awsTarget{bucket: bucket, keys: keys}, nil
+	return awsTarget{bucket, keys, given}, nil
 }
 
 func (t awsTarget) storeURL() string { return "s3://" + t.bucket + "/" + t.keys }
@@ -403,6 +407,16 @@ func setupAWS(ctx context.Context, cfg map[string]string, t awsTarget, region, v
 		}
 		if len(ids) > 0 && !slices.Contains(ids, vaultID) {
 			return anotherVault(t)
+		}
+		if len(ids) == 0 && t.given != "" { // the place of a vault, without its name?
+			ids, err := admin.Vaults(ctx, t.bucket, region, account, t.given)
+			if err != nil {
+				return fmt.Errorf("looking for a vault in s3://%s/%s: %w", t.bucket, t.given, err)
+			}
+			if len(ids) > 0 {
+				return fmt.Errorf("s3://%s/%s already is a vault. To use it here, add its name, %s, and -key with its key; for a new vault, use another prefix",
+					t.bucket, t.given, t.given[strings.LastIndexByte(t.given, '/')+1:])
+			}
 		}
 	}
 

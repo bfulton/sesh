@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bfulton/sesh/internal/server"
 	"github.com/bfulton/sesh/internal/sesh"
+	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
 )
 
@@ -60,19 +64,21 @@ func TestLocalTranscriptsOnePerSession(t *testing.T) {
 	}
 }
 
+// mustSync runs sesh sync, which must save as many sessions as want.
+func mustSync(t *testing.T, want int) {
+	t.Helper()
+	if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, fmt.Sprintf("sesh: %d sessions saved\n", want)) {
+		t.Errorf("sync: %q, %v; want %d saved", out, err, want)
+	}
+}
+
 // What was saved to one store isn't in another: sync saves every session
 // there, and lists show only what a store has.
 func TestSyncToAnotherStore(t *testing.T) {
 	home, write := syncHome(t)
 	write("aaaaaaaa-1", "First question")
-	sync := func(want string) {
-		t.Helper()
-		if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, want+" sessions saved\n") {
-			t.Errorf("sync: %q, %v; want %s saved", out, err, want)
-		}
-	}
-	sync("1")
-	sync("0")
+	mustSync(t, 1)
+	mustSync(t, 0)
 	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "First question") {
 		t.Fatalf("list: %q, %v", out, err)
 	}
@@ -81,17 +87,161 @@ func TestSyncToAnotherStore(t *testing.T) {
 	if out, _, err := runCmd(t, "list"); err != nil || strings.Contains(out, "First question") {
 		t.Errorf("list of an empty store: %q, %v", out, err)
 	}
-	sync("1")
+	mustSync(t, 1)
 	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "First question") {
 		t.Errorf("list after sync: %q, %v", out, err)
 	}
 	// Going back uploads nothing again.
 	t.Setenv("SESH_STORE", first)
-	sync("0")
+	mustSync(t, 0)
 	// Another key makes another vault, also in the same store.
 	key, _ := token.New()
 	t.Setenv("SESH_KEY", key.String())
-	sync("1")
+	mustSync(t, 1)
+}
+
+// What goes to the storage a sync began with isn't noted as saved in the one
+// that sesh init gives the vault meanwhile.
+func TestStorageChangedDuringSync(t *testing.T) {
+	home, write := syncHome(t)
+	write("aaaaaaaa-1", "First question")
+	write("bbbbbbbb-2", "Second question")
+	objects, err := server.New(filepath.Join(home, "server"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := os.Getenv("SESH_STORE")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			os.Setenv("SESH_STORE", second)
+		}
+		objects.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("SESH_STORE", srv.URL)
+	mustSync(t, 2)
+	if storeURL() != second {
+		t.Fatal("the storage didn't change")
+	}
+	mustSync(t, 2)
+	mustSync(t, 0)
+}
+
+// sync sends again what the storage lost since. Storage that is gone as a
+// whole is most likely a disk that isn't mounted: nothing goes there.
+func TestSyncAfterStorageLostSessions(t *testing.T) {
+	home, write := syncHome(t)
+	tp := write("aaaaaaaa-1", "First question")
+	root := filepath.Join(home, "store")
+	mustSync(t, 1)
+	os.RemoveAll(filepath.Join(root, "v1", "c"))
+	if n, err := syncOnce(t.Context(), true, false); n != 0 || err != nil {
+		t.Errorf("without a check of the storage: %d saved, %v", n, err)
+	}
+	mustSync(t, 1)
+	mustSync(t, 0)
+
+	os.Rename(root, root+"-away")
+	for _, mountPoint := range []bool{false, true} {
+		if mountPoint {
+			os.Mkdir(root, 0o700)
+		}
+		for _, args := range [][]string{{"sync"}, {"list"}, {"save", "-transcript", tp}} {
+			if _, _, err := runCmd(t, args...); err == nil || !strings.Contains(err.Error(), "If its disk isn't mounted, mount it") {
+				t.Errorf("sesh %s without the storage: %v", args[0], err)
+			}
+		}
+		if left, _ := os.ReadDir(root); len(left) > 0 {
+			t.Errorf("saved where the storage was: %v", left)
+		}
+	}
+	mustInit(t, "-store", store.FileURL(root)) // to start again there, as the message says
+	mustSync(t, 1)
+}
+
+// The vault's folder is copied to other computers. What one noted of its saves
+// isn't in it, or another would take those for its own.
+func TestSyncWithACopiedVault(t *testing.T) {
+	home, write := syncHome(t)
+	t.Setenv("SESH_KEY", "")
+	t.Setenv("SESH_STORE", "")
+	mustInit(t, "-store", store.FileURL(filepath.Join(home, "store")))
+	write("aaaaaaaa-1", "First question")
+	mustSync(t, 1)
+	copied := t.TempDir()
+	if err := os.CopyFS(filepath.Join(copied, "default"), os.DirFS(vaultDir())); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SESH_HOME", copied)
+	mustSync(t, 1)
+}
+
+// A session that can't be saved doesn't keep sync from the others.
+func TestSyncGoesOnAfterAFailure(t *testing.T) {
+	home, write := syncHome(t)
+	os.MkdirAll(filepath.Join(home, ".claude", "projects", "-repo", "aaaaaaaa-1.jsonl"), 0o700) // can't be read
+	write("bbbbbbbb-2", "The other one")
+	if _, _, err := runCmd(t, "sync"); err == nil || !strings.Contains(err.Error(), "1 sessions failed") {
+		t.Errorf("sync: %v; want one failure told", err)
+	}
+	if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "The other one") {
+		t.Errorf("list: %v\n%s", err, out)
+	}
+}
+
+// addsWhileSaving is a store during whose uploads the session goes on.
+type addsWhileSaving struct {
+	store.Store
+	goOn func()
+}
+
+func (s addsWhileSaving) Put(ctx context.Context, name string, data []byte) error {
+	s.goOn()
+	return s.Store.Put(ctx, name, data)
+}
+
+// sync saves what was added to a session while it was being saved.
+func TestSyncSavesWhatWasAddedMeanwhile(t *testing.T) {
+	_, write := syncHome(t)
+	p := write("aaaaaaaa-1", "First")
+	st, err := openStore(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, err := loadVault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	busy := addsWhileSaving{st, func() { write("aaaaaaaa-1", "First, then more") }}
+	if _, err := save(t.Context(), statePath(), sesh.SaveOptions{Store: busy, SessionID: "aaaaaaaa-1", TranscriptPath: p, SkipWorktree: true, Vault: v}); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, 1)
+}
+
+// sesh watch goes on saving what changes.
+func TestWatch(t *testing.T) {
+	_, write := syncHome(t)
+	write("aaaaaaaa-1", "First question")
+	ctx, stop := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { watch(ctx, time.Millisecond); close(done) }()
+	defer func() { stop(); <-done }()
+	saved := func(id string) {
+		t.Helper()
+		v, _ := loadVault()
+		for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			if st, err := openStore(ctx); err == nil {
+				if _, err := st.Get(ctx, v.EntryName(id)); err == nil {
+					return
+				}
+			}
+		}
+		t.Errorf("sesh watch didn't save %s", id)
+	}
+	saved("aaaaaaaa-1")
+	write("bbbbbbbb-2", "Second question")
+	saved("bbbbbbbb-2")
 }
 
 // sesh save takes turns with the others too: a save it overtook would put
@@ -130,7 +280,7 @@ func TestSyncWaitsForHook(t *testing.T) {
 	_, unlock := lockSaves(t.Context())
 	done := make(chan int)
 	go func() {
-		n, err := syncOnce(context.Background(), true)
+		n, err := syncOnce(context.Background(), true, true)
 		if err != nil {
 			t.Error(err)
 		}
@@ -143,7 +293,7 @@ func TestSyncWaitsForHook(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	s, _ := stamp(p)
-	noteSave(s, &sesh.SaveResult{}, nil)
+	noteSave(statePath(), s, &sesh.SaveResult{}, nil)
 	unlock()
 	if n := <-done; n != 0 {
 		t.Errorf("sync saved %d sessions the hook had just saved", n)
@@ -364,7 +514,7 @@ func TestSyncOlderCopy(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if last := loadState()[id].Last; last == nil || !last.SavedAt.Equal(a.Manifest.SavedAt) {
+		if last := loadState(statePath())[id].Last; last == nil || !last.SavedAt.Equal(a.Manifest.SavedAt) {
 			t.Errorf("this device noted %+v of a save at %v", last, a.Manifest.SavedAt)
 		}
 		return string(a.Transcript)
@@ -386,14 +536,14 @@ func TestSyncOlderCopy(t *testing.T) {
 	}
 	// A save that fails loses nothing of what the last one noted.
 	on("desktop", shared+turn("u4", "Fourth"))
-	before := loadState()[id].Last
-	store := filepath.Join(home, "store")
+	before := loadState(statePath())[id].Last
+	store := filepath.Join(home, "store", "v1", "s")
 	os.Rename(store, store+"-away")
 	os.WriteFile(store, nil, 0o600)
 	if _, _, err := runCmd(t, "sync"); err == nil {
 		t.Error("sync without a store succeeded")
 	}
-	if s := loadState()[id]; s.Failed == "" || s.Last == nil || !reflect.DeepEqual(s.Last, before) {
+	if s := loadState(statePath())[id]; s.Failed == "" || s.Last == nil || !reflect.DeepEqual(s.Last, before) {
 		t.Errorf("after a failed save: %+v, want the last save %+v", s, before)
 	}
 	os.Remove(store)

@@ -402,6 +402,21 @@ func TestInitAWSRefusals(t *testing.T) {
 		t.Errorf("region %q, want the bucket's", readConfig()["aws_region"])
 	}
 
+	// Nothing is made in AWS for a vault whose key can't be kept here.
+	f1 := setupFakeAWS(t, 0)
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone", "vault"), vaultDir()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runCmd(t, "init", "-aws", "my-bucket"); err == nil || !strings.Contains(err.Error(), "can't write the vault's settings") {
+		t.Errorf("init with a folder it can't write: %v", err)
+	}
+	if len(f1.buckets)+len(f1.users) != 0 {
+		t.Errorf("it made buckets %v and users %v", f1.buckets, f1.users)
+	}
+	if _, err := os.Lstat(vaultDir()); err != nil {
+		t.Errorf("it removed the vault's folder: %v", err)
+	}
+
 	// S3 that never accepts the new credentials fails init, but keeps them.
 	f2 := setupFakeAWS(t, 1<<30)
 	awsRetry.limit = 20 * time.Millisecond
@@ -551,8 +566,9 @@ func TestParseAWSTarget(t *testing.T) {
 		{"s3://notes/team/default/", "default", "s3://notes/team/default"},
 		{"notes/default", "work", "s3://notes/default/work"},
 		{"notes/my-default", "default", "s3://notes/my-default/default"},
+		{"s3://notes/old", "renamed", "s3://notes/old"}, // where the vault is now
 	} {
-		if got, err := parseAWSTarget(c.arg, c.vault); err != nil || got.storeURL() != c.want {
+		if got, err := parseAWSTarget(c.arg, c.vault, "s3://notes/old"); err != nil || got.storeURL() != c.want {
 			t.Errorf("-aws %s %s: %s, %v; want %s", c.arg, c.vault, got.storeURL(), err, c.want)
 		}
 	}
@@ -637,6 +653,12 @@ func TestInitAWSSecondDevice(t *testing.T) {
 		t.Errorf("init on a second device with its own vault: %v", err)
 	}
 	t.Setenv("SESH_HOME", second)
+
+	// The vault's place, given without its name, isn't where a new one goes.
+	if _, _, err := runCmd(t, "init", "-aws", "s3://my-bucket/default", "-key", first.Key.String(), "laptop"); err == nil ||
+		!strings.Contains(err.Error(), "s3://my-bucket/default already is a vault. To use it here, add its name, default,") {
+		t.Errorf("init in the place of a vault with another name: %v", err)
+	}
 
 	// What the refusal suggests works: the vault's key, or another name.
 	if _, _, err := runCmd(t, "init", "-aws", "my-bucket", "-key", first.Key.String()); err != nil {

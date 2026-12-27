@@ -76,7 +76,12 @@ func cmdInit(args []string) error {
 			if os.Getenv("SESH_KEY") != "" {
 				return errors.New("SESH_KEY is set to a different vault key; unset it first")
 			}
-			return fmt.Errorf("%s holds a different vault key: give this vault another name, or move that file away first", keyPath())
+			msg := fmt.Sprintf("%s holds a different vault key: move the folder %s away first, and keep it, since only its key reads what that vault saved",
+				keyPath(), vaultDir())
+			if *awsFlag == "" { // with it, the name is part of the place
+				msg += "; or give this vault another name"
+			}
+			return errors.New(msg)
 		}
 		v = &vault.Vault{Key: k}
 	case v == nil:
@@ -93,8 +98,13 @@ func cmdInit(args []string) error {
 	var target awsTarget
 	switch {
 	case *awsFlag != "":
-		if target, err = parseAWSTarget(*awsFlag, vaultName()); err != nil {
+		if target, err = parseAWSTarget(*awsFlag, vaultName(), before); err != nil {
 			return err
+		}
+		// AWS shows an access key once, and allows a user two, so one that can't
+		// be kept here isn't made.
+		if err := tryVaultDir(); err != nil {
+			return fmt.Errorf("can't write the vault's settings: %w", err)
 		}
 		// What an earlier run set up here, and couldn't check.
 		if left := readSettings(newConfigPath()); left["store"] == target.storeURL() {
@@ -170,6 +180,17 @@ func cmdInit(args []string) error {
 	return nil
 }
 
+// tryVaultDir makes sure that the vault's folder can take its key and
+// settings, and leaves nothing behind.
+func tryVaultDir() error {
+	if _, err := os.Lstat(vaultDir()); errors.Is(err, os.ErrNotExist) {
+		defer os.Remove(vaultDir())
+	}
+	p := filepath.Join(vaultDir(), "try")
+	defer os.Remove(p)
+	return writePrivate(p, make([]byte, 8<<10))
+}
+
 // setStore makes url cfg's store, with the S3 settings of the SESH_
 // variables, so that they needn't be set for every command, and without those
 // of the store before it. It tries the store, and refuses one that doesn't
@@ -205,7 +226,8 @@ func setStore(ctx context.Context, cfg map[string]string, url string, v *vault.V
 
 // setupMark is the prefix of the empty objects that sesh init writes to try a
 // vault's storage, each named by the id of the vault. They also show that a
-// place is taken before the vault there has any session.
+// place is taken before the vault there has any session, and to a sesh server
+// whose vault it is.
 const setupMark = "v1/check/"
 
 // tryFor is how long sesh init -store waits for a store. Tests lower it.
@@ -214,18 +236,10 @@ var tryFor = 30 * time.Second
 // tryStore does in a store what saving and reading v's sessions takes. It
 // reports whether only other vaults were set up there.
 func tryStore(ctx context.Context, st store.Store, v *vault.Vault) (others bool, err error) {
-	if r, ok := st.(*store.Remote); ok { // takes no marks, and doesn't tell of other vaults
+	var marks []string
+	if r, ok := st.(*store.Remote); ok { // doesn't tell of other vaults
 		r.Token = v.ServerToken()
-		names, err := r.List(ctx, v.CatalogPrefix())
-		for _, n := range names {
-			if !strings.HasPrefix(n, v.CatalogPrefix()) {
-				return false, errors.New("no sesh server answers there")
-			}
-		}
-		return false, err
-	}
-	marks, err := st.List(ctx, setupMark)
-	if err != nil {
+	} else if marks, err = st.List(ctx, setupMark); err != nil {
 		return false, err
 	}
 	mark := setupMark + v.ID()
@@ -395,7 +409,7 @@ func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Durati
 	}
 	ctx, unlock := lockSaves(context.Background())
 	defer unlock()
-	res, err := save(ctx, sesh.SaveOptions{
+	res, err := save(ctx, statePath(), sesh.SaveOptions{
 		SessionID: sid, TranscriptPath: tpath, Dir: dir, SkipWorktree: dir == "",
 		Vault: v, TokenDir: tokenDir(), ScanBudget: scanBudget,
 	})
@@ -408,9 +422,9 @@ func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Durati
 }
 
 // save saves the session o describes with this device's settings, in o's
-// store or else the configured one, and notes how it went for sync and
-// sesh status.
-func save(ctx context.Context, o sesh.SaveOptions) (*sesh.SaveResult, error) {
+// store or else the configured one, and notes how it went in that store's
+// file notes, for sync and sesh status.
+func save(ctx context.Context, notes string, o sesh.SaveOptions) (*sesh.SaveResult, error) {
 	before, found := stamp(o.TranscriptPath)
 	var res *sesh.SaveResult
 	var err error
@@ -419,11 +433,11 @@ func save(ctx context.Context, o sesh.SaveOptions) (*sesh.SaveResult, error) {
 	}
 	if err == nil {
 		o.Host, o.KeepSecrets, o.ScanCache = hostLabel(), keepSecrets(), scanCache(o.SessionID)
-		o.Last = loadState()[transcriptID(o.TranscriptPath)].Last
+		o.Last = loadState(notes)[transcriptID(o.TranscriptPath)].Last
 		res, err = sesh.Save(ctx, o)
 	}
 	if found {
-		noteSave(before, res, err)
+		noteSave(notes, before, res, err)
 	}
 	return res, err
 }

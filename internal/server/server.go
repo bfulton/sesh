@@ -9,7 +9,9 @@
 //	                   share token, which the server never sees. Only the
 //	                   bearer that first wrote it may overwrite it.
 //	v1/c/<vault>/<id>  catalog entry. Readable, writable and listable only by
-//	                   the bearer that first wrote anything in that vault.
+//	                   the bearer that first wrote anything of that vault.
+//	v1/check/<vault>   empty, under the same rule. sesh init writes it, which
+//	                   makes the vault its bearer's before the first save.
 //
 // A bearer is identified by the SHA-256 of its token, so the server stores
 // no secrets.
@@ -50,14 +52,16 @@ func New(dir string) (*Server, error) {
 }
 
 // scope is the unit of ownership for a name: the archive itself, or the
-// whole vault for catalog entries.
+// whole vault for its catalog entries and its mark.
 func scope(name string) (string, bool) {
 	parts := strings.Split(name, "/")
 	switch {
 	case len(parts) == 3 && parts[0] == "v1" && parts[1] == "s":
 		return name, true
-	case len(parts) >= 3 && parts[0] == "v1" && parts[1] == "c":
+	case len(parts) == 4 && parts[0] == "v1" && parts[1] == "c":
 		return strings.Join(parts[:3], "/"), true
+	case len(parts) == 3 && parts[0] == "v1" && parts[1] == "check":
+		return "v1/c/" + parts[2], true
 	}
 	return "", false
 }
@@ -123,7 +127,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request, name, sc string) {
-	if strings.HasPrefix(name, "v1/c/") {
+	if !strings.HasPrefix(name, "v1/s/") {
 		ok, err := s.owns(sc, bearerHash(r), false)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -178,7 +182,8 @@ func (s *Server) put(w http.ResponseWriter, r *http.Request, name, sc string) {
 func (s *Server) list(w http.ResponseWriter, r *http.Request) {
 	prefix := r.URL.Query().Get("prefix")
 	parts := strings.Split(prefix, "/")
-	if len(parts) < 3 || parts[0] != "v1" || parts[1] != "c" || parts[2] == "" {
+	// With the slash after the vault: without, ids that start alike would match.
+	if len(parts) < 4 || parts[0] != "v1" || parts[1] != "c" || parts[2] == "" {
 		http.Error(w, "listing is only allowed within a vault's catalog", http.StatusBadRequest)
 		return
 	}
