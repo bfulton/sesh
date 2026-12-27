@@ -154,7 +154,7 @@ A save also never keeps credentials in the remote URL it records: its user infor
 
 Rules can match text that isn't a secret, such as a test fixture with a private key. To save everything as it is, set `redact=off` in `config` or `SESH_REDACT=off`.
 
-The first save of a session scans all of it, at roughly 1 MB a second. `~/.sesh/VAULT/scanned/` remembers what was clean, and keeps redacted copies of what held secrets, so later saves scan only what changed. The `Stop` hook spends at most 3 minutes scanning, and `/sesh save` 2 minutes; a save out of time uploads nothing, keeps what it scanned, and the next save carries on.
+The first save of a session scans all of it, at roughly 1 MB a second. `~/.sesh/VAULT/scanned/` remembers what was clean, and keeps redacted copies of what held secrets, so later saves scan only what changed. The plugin's save after a turn spends at most 3 minutes scanning, and `/sesh save` 2 minutes; a save out of time uploads nothing, keeps what it scanned, and the next save carries on.
 
 ## Storage
 
