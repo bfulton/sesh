@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -408,8 +409,105 @@ func TestInitAWSRefusals(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "credentials can't use s3://slow-bucket/default") {
 		t.Fatalf("init with refused credentials: %v", err)
 	}
-	if readConfig()["aws_access_key_id"] == "" || f2.keys[awsTarget{bucket: "slow-bucket", keys: "default"}.userName()] != 1 {
+	if readSettings(newConfigPath())["aws_access_key_id"] == "" || f2.keys[awsTarget{bucket: "slow-bucket", keys: "default"}.userName()] != 1 {
 		t.Error("credentials lost after a failed check")
+	}
+
+	// So does a bucket whose public access settings they may not read: every
+	// command would refuse it.
+	f3 := setupFakeAWS(t, 0)
+	awsRetry.limit = 20 * time.Millisecond
+	f3.objects = func(w http.ResponseWriter, r *http.Request, admin bool) bool {
+		if admin || !r.URL.Query().Has("publicAccessBlock") {
+			return false
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, "<Error><Code>AccessDenied</Code></Error>")
+		return true
+	}
+	if _, _, err := runCmd(t, "init", "-aws", "my-bucket"); err == nil || !strings.Contains(err.Error(), "can't check that bucket my-bucket") {
+		t.Errorf("init with a bucket the vault's user can't check: %v", err)
+	}
+}
+
+// A vault keeps the storage it has until its new one passes the check, and the
+// next run there uses the access key that the failed one made.
+func TestInitAWSKeepsStorageUntilChecked(t *testing.T) {
+	f := setupFakeAWS(t, 0)
+	claudeEnv(t, false, false)
+	broken := true
+	f.objects = func(w http.ResponseWriter, r *http.Request, admin bool) bool {
+		if admin || !broken || r.Method != http.MethodPut {
+			return false
+		}
+		w.WriteHeader(http.StatusForbidden)
+		fmt.Fprint(w, `<Error><Code>AccessDenied</Code><Message>not authorized to perform: kms:GenerateDataKey</Message></Error>`)
+		return true
+	}
+	fails := func() string {
+		t.Helper()
+		_, _, err := runCmd(t, "init", "-aws", "corp")
+		if err == nil {
+			t.Fatal("init succeeded with a KMS key that the vault may not use")
+		}
+		return err.Error()
+	}
+	user := awsTarget{bucket: "corp", keys: "default"}.userName()
+
+	// A first setup that fails leaves no storage behind.
+	if err := fails(); strings.Contains(err, "still uses") {
+		t.Errorf("a vault without storage: %s", err)
+	}
+	if out := mustInit(t); !strings.Contains(out, "This storage is a folder") {
+		t.Errorf("plain init after a failed init -aws printed:\n%s", out)
+	}
+
+	before := readConfig()
+	before["redact"] = "off"
+	if err := writeConfig(before); err != nil {
+		t.Fatal(err)
+	}
+	if err := fails(); !strings.Contains(err, "The vault still uses "+before["store"]) {
+		t.Errorf("a vault with storage: %s", err)
+	}
+	if cfg := readConfig(); !maps.Equal(cfg, before) {
+		t.Errorf("a failed init changed the config to %v", redactedCfg(cfg))
+	}
+
+	broken = false
+	if out := mustInit(t, "-aws", "corp"); !strings.Contains(out, "they stay in "+before["store"]) {
+		t.Errorf("init doesn't say where the sessions are:\n%s", out)
+	}
+	cfg := readConfig()
+	if cfg["store"] != "s3://corp/default" || cfg["redact"] != "off" || f.keys[user] != 1 {
+		t.Errorf("once the bucket worked: config %v, %d access keys", redactedCfg(cfg), f.keys[user])
+	}
+	if _, err := os.Stat(newConfigPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the new settings are still in %s", newConfigPath())
+	}
+
+	// The key that replaces a dead one isn't lost either.
+	f.dead[cfg["aws_access_key_id"]], broken = true, true
+	for range 2 {
+		if err := fails(); strings.Contains(err, "still uses") {
+			t.Errorf("init of the storage it has: %s", err)
+		}
+	}
+	broken = false
+	mustInit(t, "-aws", "corp")
+	if f.keys[user] != 2 || readConfig()["aws_access_key_id"] == cfg["aws_access_key_id"] {
+		t.Errorf("after a dead key was replaced: %d access keys made, want 2", f.keys[user])
+	}
+
+	// What failed elsewhere doesn't cost the vault the key it has here.
+	broken = true
+	if _, _, err := runCmd(t, "init", "-aws", "other"); err == nil {
+		t.Fatal("init succeeded with a KMS key that the vault may not use")
+	}
+	broken = false
+	mustInit(t, "-aws", "corp")
+	if f.keys[user] != 2 {
+		t.Errorf("after a failed init elsewhere: %d access keys made, want 2", f.keys[user])
 	}
 }
 
@@ -440,6 +538,23 @@ func TestOpenStoreEndsWithItsContext(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("openStore ran on past its context")
+	}
+}
+
+// The vault's name ends its place in the bucket, once: the storage that sesh
+// status shows means that place too.
+func TestParseAWSTarget(t *testing.T) {
+	for _, c := range []struct{ arg, vault, want string }{
+		{"notes", "default", "s3://notes/default"},
+		{"notes/team", "default", "s3://notes/team/default"},
+		{"s3://notes/default", "default", "s3://notes/default"},
+		{"s3://notes/team/default/", "default", "s3://notes/team/default"},
+		{"notes/default", "work", "s3://notes/default/work"},
+		{"notes/my-default", "default", "s3://notes/my-default/default"},
+	} {
+		if got, err := parseAWSTarget(c.arg, c.vault); err != nil || got.storeURL() != c.want {
+			t.Errorf("-aws %s %s: %s, %v; want %s", c.arg, c.vault, got.storeURL(), err, c.want)
+		}
 	}
 }
 
@@ -492,7 +607,8 @@ func TestInitAWSSecondDevice(t *testing.T) {
 		t.Helper()
 		f.policies[user] = "as it was"
 		_, _, err := runCmd(t, "init", "-aws", "my-bucket")
-		if err == nil || !strings.Contains(err.Error(), "already is a vault") || !strings.Contains(err.Error(), "copy the folder "+vaultDir()) {
+		if err == nil || !strings.Contains(err.Error(), "already is a vault") || !strings.Contains(err.Error(), "copy the folder "+vaultDir()) ||
+			strings.Contains(err.Error(), "its own") {
 			t.Errorf("init on a second device, %s: %v", when, err)
 		}
 		if left, _ := os.ReadDir(second); len(left) != 0 {
@@ -512,6 +628,15 @@ func TestInitAWSSecondDevice(t *testing.T) {
 		t.Fatal(err)
 	}
 	refused("with a session saved")
+
+	// A device with a vault of its own must not copy that folder over it.
+	t.Setenv("SESH_HOME", t.TempDir())
+	mustInit(t)
+	if _, _, err := runCmd(t, "init", "-aws", "my-bucket"); err == nil || !strings.Contains(err.Error(), "already is a vault") ||
+		!strings.Contains(err.Error(), "a vault of its own in "+vaultDir()+". Move that folder away first") {
+		t.Errorf("init on a second device with its own vault: %v", err)
+	}
+	t.Setenv("SESH_HOME", second)
 
 	// What the refusal suggests works: the vault's key, or another name.
 	if _, _, err := runCmd(t, "init", "-aws", "my-bucket", "-key", first.Key.String()); err != nil {

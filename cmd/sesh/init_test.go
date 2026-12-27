@@ -1,12 +1,16 @@
 package main
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bfulton/sesh/internal/server"
 	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
 )
@@ -23,6 +27,23 @@ func setupHome(t *testing.T) (home string) {
 	t.Setenv("SESH_VAULT", "")
 	claudeEnv(t, false, false)
 	return home
+}
+
+// seshServer starts a sesh server and returns its URL.
+func seshServer(t *testing.T) string {
+	t.Helper()
+	s, err := server.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			t.Errorf("%s %s without the vault's token", r.Method, r.URL)
+		}
+		s.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL
 }
 
 func mustInit(t *testing.T, args ...string) (stdout string) {
@@ -183,6 +204,18 @@ func TestInitStoreSettings(t *testing.T) {
 		t.Errorf("init of the same store speaks of another:\n%s", out)
 	}
 
+	// A session token goes with its access key: a new key doesn't get the old
+	// one's.
+	withSettings(true)
+	for _, token := range []string{"temporary", ""} {
+		t.Setenv("SESH_AWS_SESSION_TOKEN", token)
+		mustInit(t, "-store", "s3://mine/x")
+		if got := readConfig()["aws_session_token"]; got != token {
+			t.Errorf("session token %q in the config, want %q", got, token)
+		}
+	}
+	withSettings(false)
+
 	// Another store doesn't get the first one's credentials.
 	if _, _, err := runCmd(t, "init", "-store", "s3://other/x"); err == nil || !strings.Contains(err.Error(), "needs credentials") {
 		t.Errorf("init of another store without credentials: %v", err)
@@ -200,11 +233,12 @@ func TestInitStoreSettings(t *testing.T) {
 		t.Errorf("a refused init changed the store to %s", storeURL())
 	}
 
-	out := mustInit(t, "-store", "https://sesh.example")
+	srv := seshServer(t)
+	out := mustInit(t, "-store", srv)
 	if !strings.Contains(out, "they stay in s3://mine/x;") || !strings.Contains(out, "sesh sync saves every session") {
 		t.Errorf("init of another store doesn't say where the sessions are:\n%s", out)
 	}
-	if cfg := readConfig(); len(cfg) != 1 || cfg["store"] != "https://sesh.example" {
+	if cfg := readConfig(); len(cfg) != 1 || cfg["store"] != srv {
 		t.Errorf("config %v, want the store alone", redactedCfg(cfg))
 	}
 
@@ -216,6 +250,102 @@ func TestInitStoreSettings(t *testing.T) {
 	}
 	if out := mustInit(t, "-aws", "aws-bucket"); !strings.Contains(out, "SESH_AWS_ENDPOINT_URL_S3 is set, and overrides the vault's aws_endpoint_url_s3.") {
 		t.Errorf("no note of the endpoint:\n%s", out)
+	}
+}
+
+// init -store refuses storage that doesn't work, instead of leaving that to
+// the first save, whose error the hook doesn't show. The vault stays as it is.
+func TestInitStoreTriesIt(t *testing.T) {
+	f := setupFakeAWS(t, 0)
+	claudeEnv(t, false, false)
+	f.addBucket("mine", "auto", f.account, true)
+	for k, v := range map[string]string{
+		"SESH_AWS_ACCESS_KEY_ID": "id", "SESH_AWS_SECRET_ACCESS_KEY": "made-up", "SESH_AWS_REGION": "auto",
+		"SESH_AWS_ENDPOINT_URL_S3": awsCheckEndpoint, "SESH_S3_PATH_STYLE": "1",
+	} {
+		t.Setenv(k, v)
+	}
+	mustInit(t, "-store", "s3://mine/x")
+	v, _ := loadVault()
+	if _, err := f.backend.HeadObject("mine", "x/"+setupMark+v.ID()); err != nil {
+		t.Errorf("init left no mark: %v", err)
+	}
+	before, _ := os.ReadFile(configPath())
+	refused := func(url, want string) {
+		t.Helper()
+		if _, _, err := runCmd(t, "init", "-store", url); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("init -store %s: %v, want %q", url, err, want)
+		}
+		if now, _ := os.ReadFile(configPath()); string(now) != string(before) {
+			t.Fatalf("init -store %s, refused, changed the config", url)
+		}
+	}
+	forbid := func(what string, forbidden func(*http.Request) bool) {
+		f.objects = func(w http.ResponseWriter, r *http.Request, _ bool) bool {
+			if !forbidden(r) {
+				return false
+			}
+			w.WriteHeader(http.StatusForbidden)
+			io.WriteString(w, "<Error><Code>"+what+"</Code></Error>")
+			return true
+		}
+	}
+
+	// The bucket passed the public access check a moment ago, which says
+	// nothing about these credentials.
+	t.Setenv("SESH_AWS_ACCESS_KEY_ID", "wrong")
+	forbid("InvalidAccessKeyId", func(r *http.Request) bool {
+		return strings.Contains(r.Header.Get("Authorization"), "Credential=wrong/")
+	})
+	refused("s3://mine/x", "InvalidAccessKeyId")
+	t.Setenv("SESH_AWS_ACCESS_KEY_ID", "id")
+	forbid("MayNotWrite", func(r *http.Request) bool { return r.Method == http.MethodPut })
+	refused("s3://mine/x", "MayNotWrite")
+	forbid("MayNotRead", func(r *http.Request) bool {
+		return r.Method == http.MethodGet && strings.Contains(r.URL.Path, setupMark)
+	})
+	refused("s3://mine/x", "MayNotRead")
+	forbid("MayNotList", func(r *http.Request) bool { return r.URL.Query().Has("list-type") })
+	refused("s3://mine/x", "MayNotList")
+	f.objects = nil
+	checkAllBuckets = false // as for storage other than AWS's
+	refused("s3://none/x", "NoSuchBucket")
+
+	refused("http://127.0.0.1:1", "can't use http://127.0.0.1:1")
+	refused("file:///dev/null/x", "can't use file:///dev/null/x")
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<html>\nHello\n</html>\n") }))
+	defer site.Close()
+	refused(site.URL, "no sesh server answers there")
+	defer func(d time.Duration) { tryFor = d }(tryFor)
+	tryFor = 50 * time.Millisecond
+	ended := make(chan struct{})
+	silent := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-ended }))
+	defer silent.Close()
+	defer close(ended)
+	refused(silent.URL, "deadline exceeded")
+}
+
+// Several vaults can share a store, so a second device that makes one of its
+// own there isn't stopped, as with -aws, but told.
+func TestInitStoreOfAnotherVault(t *testing.T) {
+	setupHome(t)
+	shared := store.FileURL(t.TempDir())
+	const note = "this storage holds another vault too"
+	for range 2 {
+		if out := mustInit(t, "-store", shared); strings.Contains(out, note) {
+			t.Errorf("the first vault, alone there, is told:\n%s", out)
+		}
+	}
+	first := seshHome()
+	t.Setenv("SESH_HOME", t.TempDir())
+	if out := mustInit(t, "-store", shared); !strings.Contains(out, note) || !strings.Contains(out, "move the folder "+vaultDir()+" away") {
+		t.Errorf("the second one isn't:\n%s", out)
+	}
+	for _, home := range []string{seshHome(), first} { // both know by now
+		t.Setenv("SESH_HOME", home)
+		if out := mustInit(t, "-store", shared); strings.Contains(out, note) {
+			t.Errorf("told again:\n%s", out)
+		}
 	}
 }
 
@@ -306,10 +436,9 @@ func TestInitDefaultStore(t *testing.T) {
 	if got, want := st.(*store.Dir).Root, filepath.Join(odd, "default", "store"); got != want {
 		t.Errorf("the default store is %s, want %s", got, want)
 	}
-	if _, _, err := runCmd(t, "init", "-store", "https://sesh.example"); err != nil {
-		t.Fatal(err)
-	}
-	if out := mustInit(t); !strings.Contains(out, "copy the folder "+vaultDir()) || !strings.Contains(out, "run sesh env in your own terminal") {
+	mustInit(t, "-store", seshServer(t))
+	if out := mustInit(t); !strings.Contains(out, "copy the folder "+vaultDir()) || !strings.Contains(out, "move it away first") ||
+		!strings.Contains(out, "run sesh env in your own terminal") {
 		t.Errorf("init with a sesh server printed:\n%s", out)
 	}
 }

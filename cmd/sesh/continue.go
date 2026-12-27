@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -88,26 +89,30 @@ func cmdInit(args []string) error {
 
 	cfg := readConfig()
 	before := cfg["store"]
+	others := false // whether another vault is in the same place
 	var target awsTarget
 	switch {
 	case *awsFlag != "":
 		if target, err = parseAWSTarget(*awsFlag, vaultName()); err != nil {
 			return err
 		}
+		// What an earlier run set up here, and couldn't check.
+		if left := readSettings(newConfigPath()); left["store"] == target.storeURL() {
+			left["redact"] = cfg["redact"]
+			cfg = left
+		}
 		if err := setupAWS(ctx, cfg, target, *regionFlag, v.ID()); err != nil {
 			return err
 		}
 	case *storeFlag != "":
-		if err := setStore(ctx, cfg, *storeFlag); err != nil {
+		if others, err = setStore(ctx, cfg, *storeFlag, v); err != nil {
 			return err
 		}
 	case before == "":
 		cfg["store"] = store.FileURL(filepath.Join(vaultDir(), "store"))
 	}
 
-	// Written only now, so that a refused init leaves nothing behind; and
-	// before the new access key is checked, so that it isn't lost if the
-	// check fails, since AWS shows it once.
+	// Written only now, so that a refused init leaves nothing behind.
 	if err := os.MkdirAll(vaultDir(), 0o700); err != nil {
 		return err
 	}
@@ -118,11 +123,21 @@ func cmdInit(args []string) error {
 		}
 		kept = &v.Key
 	}
-	if err := writeConfig(cfg); err != nil {
-		return err
-	}
-	if *awsFlag != "" {
-		if err := checkS3(ctx, cfg, target, v.ID()); err != nil {
+	if *awsFlag == "" {
+		if err := writeConfig(cfg); err != nil {
+			return err
+		}
+	} else {
+		if err := writeSettings(newConfigPath(), cfg); err != nil {
+			return err
+		}
+		if err := checkS3(ctx, cfg, target, v); err != nil {
+			if before != "" && before != target.storeURL() {
+				err = fmt.Errorf("%w\nThe vault still uses %s", err, store.Redact(before))
+			}
+			return err
+		}
+		if err := os.Rename(newConfigPath(), configPath()); err != nil {
 			return err
 		}
 		fmt.Printf("IAM user %s can read and write %s, and nothing else.\n", target.userName(), target.storeURL())
@@ -147,15 +162,23 @@ func cmdInit(args []string) error {
 	} else {
 		fmt.Printf("Vault key:\n%s\n\nKeep it safe: it is the only way to read your sessions. Anyone with it can.\n", v.Key)
 	}
+	if others {
+		fmt.Printf("\nNote: this storage holds another vault too, and neither shows the other's sessions. If it is yours, from\n"+
+			"another device, use it here instead: move the folder %s away, and copy that device's in its place.\n", vaultDir())
+	}
 	fmt.Print(nextSteps(before, cfg["store"]))
 	return nil
 }
 
 // setStore makes url cfg's store, with the S3 settings of the SESH_
 // variables, so that they needn't be set for every command, and without those
-// of the store before it. It refuses a store that sesh can't use.
-func setStore(ctx context.Context, cfg map[string]string, url string) error {
+// of the store before it. It tries the store, and refuses one that doesn't
+// work. It reports whether it holds only other vaults than v.
+func setStore(ctx context.Context, cfg map[string]string, url string, v *vault.Vault) (others bool, err error) {
 	moved := cfg["store"] != "" && cfg["store"] != url
+	if os.Getenv("SESH_AWS_ACCESS_KEY_ID") != "" {
+		delete(cfg, "aws_session_token") // it goes with the access key it came with
+	}
 	for _, k := range configKeys {
 		if !s3Setting(k.key) {
 			continue
@@ -168,8 +191,49 @@ func setStore(ctx context.Context, cfg map[string]string, url string) error {
 		}
 	}
 	cfg["store"] = url
-	_, err := openStoreOf(ctx, func(key string) string { return cfg[key] })
-	return err
+	ctx, cancel := context.WithTimeout(ctx, tryFor)
+	defer cancel()
+	st, err := openStoreOf(ctx, func(key string) string { return cfg[key] })
+	if err != nil {
+		return false, err
+	}
+	if others, err = tryStore(ctx, st, v); err != nil {
+		return false, fmt.Errorf("can't use %s: %w", store.Redact(url), err)
+	}
+	return others, nil
+}
+
+// setupMark is the prefix of the empty objects that sesh init writes to try a
+// vault's storage, each named by the id of the vault. They also show that a
+// place is taken before the vault there has any session.
+const setupMark = "v1/check/"
+
+// tryFor is how long sesh init -store waits for a store. Tests lower it.
+var tryFor = 30 * time.Second
+
+// tryStore does in a store what saving and reading v's sessions takes. It
+// reports whether only other vaults were set up there.
+func tryStore(ctx context.Context, st store.Store, v *vault.Vault) (others bool, err error) {
+	if r, ok := st.(*store.Remote); ok { // takes no marks, and doesn't tell of other vaults
+		r.Token = v.ServerToken()
+		names, err := r.List(ctx, v.CatalogPrefix())
+		for _, n := range names {
+			if !strings.HasPrefix(n, v.CatalogPrefix()) {
+				return false, errors.New("no sesh server answers there")
+			}
+		}
+		return false, err
+	}
+	marks, err := st.List(ctx, setupMark)
+	if err != nil {
+		return false, err
+	}
+	mark := setupMark + v.ID()
+	if err := st.Put(ctx, mark, nil); err != nil {
+		return false, err
+	}
+	_, err = st.Get(ctx, mark)
+	return len(marks) > 0 && !slices.Contains(marks, mark), err
 }
 
 // nextSteps says how to go on once the vault is set up. before is the store
@@ -190,7 +254,8 @@ unless they share it. For storage they can reach, run sesh init -aws BUCKET%s,
 or sesh init -store URL%s with an s3:// or https:// URL.
 `, vaultArg(), vaultArg())
 	} else {
-		fmt.Fprintf(&b, "On another device:      copy the folder %s to the same place\n"+
+		fmt.Fprintf(&b, "On another device:      copy the folder %s to the same place. If that has a\n"+
+			"                        vault of its own, move it away first: only its key reads what it saved\n"+
 			"In Claude Code cloud:   run sesh env%s in your own terminal, and set its variables in\n"+
 			"                        your environment's settings\n", vaultDir(), vaultArg())
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/aws/smithy-go"
 
 	"github.com/bfulton/sesh/internal/store"
+	"github.com/bfulton/sesh/internal/vault"
 )
 
 // awsAdmin is what sesh init -aws asks of AWS, with the credentials of
@@ -112,6 +113,11 @@ func (a *sdkAdmin) s3(region string) *s3.Client {
 }
 
 func (a *sdkAdmin) Account(ctx context.Context) (string, string, error) {
+	// Asked for on their own, since the error of a call without credentials
+	// is about the last place the SDK looks, an EC2 instance's role.
+	if _, err := a.cfg.Credentials.Retrieve(ctx); err != nil {
+		return "", "", fmt.Errorf("no AWS credentials to use. Set AWS_PROFILE to one of your profiles, and log in to it if it needs that: %w", err)
+	}
 	out, err := sts.NewFromConfig(a.cfg, func(o *sts.Options) {
 		if o.Region == "" {
 			o.Region = "us-east-1"
@@ -297,9 +303,10 @@ func parseAWSTarget(arg, vault string) (awsTarget, error) {
 	if prefix != "" && (!validPrefix.MatchString(prefix) || strings.Contains("/"+prefix+"/", "/./") || strings.Contains("/"+prefix+"/", "/../")) {
 		return awsTarget{}, fmt.Errorf("prefix %q: use letters, digits, ., - and _, in parts separated by /", prefix)
 	}
-	keys := vault
-	if prefix != "" {
-		keys = prefix + "/" + vault
+	// The vault's own place, as sesh status shows it, has its name already.
+	keys := prefix
+	if !strings.HasSuffix("/"+prefix, "/"+vault) {
+		keys = strings.TrimPrefix(prefix+"/"+vault, "/")
 	}
 	// The user of a vault at PREFIX may use the keys under PREFIX/v1, where a
 	// vault keeps its objects, so no other vault goes there.
@@ -448,17 +455,17 @@ func setupAWS(ctx context.Context, cfg map[string]string, t awsTarget, region, v
 // anotherVault is the error of setting up a vault where another one is. It
 // comes from running sesh init again on a second device, with a new key.
 func anotherVault(t awsTarget) error {
+	own := ""
+	if k, _ := fileKey(); k != nil {
+		own = fmt.Sprintf("This device has a vault of its own in %s. Move that folder away first, and keep it: "+
+			"only its key reads what that vault saved.\n", vaultDir())
+	}
 	return fmt.Errorf(`%s already is a vault, with another key.
 To use that vault here, copy the folder %s from the device that has it, or add -key and its key, which sesh key%s prints there.
-To make a new vault, add another name for it.
+%sTo make a new vault, add another name for it.
 If the key is lost, nothing can read what is there: delete everything under %s/ and run this again`,
-		t.storeURL(), vaultDir(), vaultArg(), t.storeURL())
+		t.storeURL(), vaultDir(), vaultArg(), own, t.storeURL())
 }
-
-// setupMark is the prefix of the empty objects that sesh init -aws writes to
-// check a vault's credentials, each named by the id of the vault. They also
-// show that a place is taken before the vault there has any session.
-const setupMark = "v1/check/"
 
 // awsCheckEndpoint is where checkS3 finds S3 in tests.
 var awsCheckEndpoint string
@@ -466,7 +473,7 @@ var awsCheckEndpoint string
 // checkS3 waits until the vault's credentials can do all that sesh needs:
 // list its objects, write and read one, and check that the bucket blocks
 // public access.
-func checkS3(ctx context.Context, cfg map[string]string, t awsTarget, vaultID string) error {
+func checkS3(ctx context.Context, cfg map[string]string, t awsTarget, v *vault.Vault) error {
 	c := s3Config(func(key string) string { return cfg[key] })
 	if awsCheckEndpoint != "" {
 		c.Endpoint, c.PathStyle = awsCheckEndpoint, true
@@ -478,16 +485,10 @@ func checkS3(ctx context.Context, cfg map[string]string, t awsTarget, vaultID st
 	// S3 names the KMS permission that is missing.
 	kms := func(err error) bool { return strings.Contains(err.Error(), "kms:") }
 	err = retry(ctx, "the vault's access key", func() error {
-		if _, err := st.List(ctx, setupMark); err != nil {
-			return err
-		}
 		if err := st.CheckPrivate(ctx); err != nil {
 			return err
 		}
-		if err := st.Put(ctx, setupMark+vaultID, nil); err != nil {
-			return err
-		}
-		_, err := st.Get(ctx, setupMark+vaultID)
+		_, err := tryStore(ctx, st, v)
 		return err
 	}, func(err error) bool { return !kms(err) })
 	switch {

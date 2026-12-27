@@ -237,6 +237,22 @@ func TestSDKAccount(t *testing.T) {
 	}
 }
 
+// Without AWS credentials init says so, and what to set.
+func TestInitAWSWithoutCredentials(t *testing.T) {
+	setupHome(t)
+	none := filepath.Join(t.TempDir(), "none")
+	for k, v := range map[string]string{
+		"AWS_CONFIG_FILE": none, "AWS_SHARED_CREDENTIALS_FILE": none, "AWS_PROFILE": "", "AWS_EC2_METADATA_DISABLED": "true",
+		"AWS_ACCESS_KEY_ID": "", "AWS_SECRET_ACCESS_KEY": "", "AWS_SESSION_TOKEN": "", "AWS_WEB_IDENTITY_TOKEN_FILE": "",
+		"AWS_CONTAINER_CREDENTIALS_RELATIVE_URI": "", "AWS_CONTAINER_CREDENTIALS_FULL_URI": "",
+	} {
+		t.Setenv(k, v)
+	}
+	if _, _, err := runCmd(t, "init", "-aws", "my-bucket"); err == nil || !strings.Contains(err.Error(), "no AWS credentials to use. Set AWS_PROFILE") {
+		t.Errorf("init -aws without AWS credentials: %v", err)
+	}
+}
+
 // An AWS profile that assumes a role with an MFA device works: init asks for
 // the code.
 func TestAWSProfileWithMFA(t *testing.T) {

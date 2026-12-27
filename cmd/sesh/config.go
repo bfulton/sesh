@@ -27,6 +27,7 @@ import (
 //	<vault>/config    key=value lines: "store" is the storage URL;
 //	                  "redact=off" saves secrets as they are; the aws_
 //	                  settings are an s3 store's credentials and region
+//	<vault>/config.new  what sesh init -aws set up and hasn't checked yet
 //	<vault>/key       the vault key
 //	<vault>/tokens/   share tokens for sessions saved without a vault
 //	<vault>/cache/    per store, decrypted sessions (this device only)
@@ -103,9 +104,18 @@ func checkVault() error {
 // vaultDir is the folder of the vault's settings and local state.
 func vaultDir() string { return filepath.Join(seshHome(), vaultName()) }
 
-func readConfig() map[string]string {
+func configPath() string { return filepath.Join(vaultDir(), "config") }
+
+// newConfigPath is where sesh init -aws keeps the vault's new settings until
+// they pass its check. The vault goes on with those it has, and the next run
+// finds the access key, which AWS shows once.
+func newConfigPath() string { return configPath() + ".new" }
+
+func readConfig() map[string]string { return readSettings(configPath()) }
+
+func readSettings(path string) map[string]string {
 	cfg := map[string]string{}
-	f, err := os.Open(filepath.Join(vaultDir(), "config"))
+	f, err := os.Open(path)
 	if err != nil {
 		return cfg
 	}
@@ -142,7 +152,9 @@ func s3Setting(key string) bool {
 	return strings.HasPrefix(key, "aws_") || key == "s3_path_style"
 }
 
-func writeConfig(cfg map[string]string) error {
+func writeConfig(cfg map[string]string) error { return writeSettings(configPath(), cfg) }
+
+func writeSettings(path string, cfg map[string]string) error {
 	var b strings.Builder
 	b.WriteString("# sesh settings for this vault; each SESH_ variable overrides its setting\n")
 	for _, k := range configKeys {
@@ -150,7 +162,7 @@ func writeConfig(cfg map[string]string) error {
 			fmt.Fprintf(&b, "%s=%s\n", k.key, v)
 		}
 	}
-	return writePrivate(filepath.Join(vaultDir(), "config"), []byte(b.String()))
+	return writePrivate(path, []byte(b.String()))
 }
 
 // setting returns a setting: its variable if set, else the config file's.
