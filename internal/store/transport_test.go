@@ -24,6 +24,9 @@ func TestStandstill(t *testing.T) {
 			t.Parallel()
 			done := make(chan bool)
 			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.ProtoMajor != map[bool]int{false: 1, true: 2}[how == "http2"] {
+					t.Errorf("%s used", r.Proto)
+				}
 				next := func() { time.Sleep(limit / 40) }
 				if strings.HasSuffix(r.URL.Path, "/still") {
 					next = func() { <-done }
