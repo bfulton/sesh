@@ -15,6 +15,7 @@ import (
 
 	"github.com/bfulton/sesh/internal/redact"
 	"github.com/bfulton/sesh/internal/sesh"
+	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/transcript"
 )
 
@@ -255,14 +256,14 @@ func statusText() string {
 	case err != nil:
 		fmt.Fprintf(&b, "vault: error: %v\n", err)
 	case v == nil:
-		fmt.Fprintf(&b, "vault: %s, no key (run sesh init, or set SESH_KEY)\n", vaultName())
+		fmt.Fprintf(&b, "vault: %s, no key (run sesh init%s, or set SESH_KEY)\n", vaultName(), vaultArg())
 	default:
 		fmt.Fprintf(&b, "vault: %s, %s…\n", vaultName(), v.ID()[:8])
 	}
 	if u := storeURL(); u != "" {
-		fmt.Fprintf(&b, "store: %s\n", redactURL(u))
+		fmt.Fprintf(&b, "store: %s\n", store.Redact(u))
 	} else {
-		b.WriteString("store: none (run sesh init, or set SESH_STORE)\n")
+		fmt.Fprintf(&b, "store: none (run sesh init%s, or set SESH_STORE)\n", vaultArg())
 	}
 	if keepSecrets() {
 		b.WriteString("redaction: off (redact=off)\n")
@@ -283,13 +284,6 @@ func statusText() string {
 		b.WriteString("sessions whose last save failed, which sesh sync saves:\n" + strings.Join(failed, ""))
 	}
 	return b.String()
-}
-
-func redactURL(u string) string {
-	if i := strings.Index(u, "@"); i >= 0 && strings.Contains(u[:i], "://") {
-		return u[:strings.Index(u, "://")+3] + "…" + u[i:]
-	}
-	return u
 }
 
 // recordHook writes the latest hook run to ~/.sesh/hook-status.json, so a

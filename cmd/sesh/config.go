@@ -52,7 +52,7 @@ func seshHome() string {
 // first setup needs no name.
 const defaultVault = "default"
 
-// vaultOverride is the vault sesh init names on its command line.
+// vaultOverride is the vault a command names on its command line.
 var vaultOverride string
 
 func vaultName() string {
@@ -63,6 +63,15 @@ func vaultName() string {
 		return n
 	}
 	return defaultVault
+}
+
+// vaultArg is what a command such as sesh init needs after it to act on this
+// vault: its name, unless it is the default one and SESH_VAULT names no other.
+func vaultArg() string {
+	if n := os.Getenv("SESH_VAULT"); vaultName() == defaultVault && (n == "" || n == defaultVault) {
+		return ""
+	}
+	return " " + vaultName()
 }
 
 // validVault matches a vault name: it names a folder, the last part of an
@@ -120,10 +129,12 @@ var configKeys = []struct{ key, env string }{
 	{"s3_path_style", "SESH_S3_PATH_STYLE"},
 }
 
+// s3Setting reports whether a setting describes an s3 store.
+func s3Setting(key string) bool {
+	return strings.HasPrefix(key, "aws_") || key == "s3_path_style"
+}
+
 func writeConfig(cfg map[string]string) error {
-	if err := os.MkdirAll(vaultDir(), 0o700); err != nil {
-		return err
-	}
 	var b strings.Builder
 	b.WriteString("# sesh settings for this vault; each SESH_ variable overrides its setting\n")
 	for _, k := range configKeys {
@@ -131,7 +142,7 @@ func writeConfig(cfg map[string]string) error {
 			fmt.Fprintf(&b, "%s=%s\n", k.key, v)
 		}
 	}
-	return os.WriteFile(filepath.Join(vaultDir(), "config"), []byte(b.String()), 0o600)
+	return writePrivate(filepath.Join(vaultDir(), "config"), []byte(b.String()))
 }
 
 // setting returns a setting: its variable if set, else the config file's.
@@ -146,38 +157,57 @@ func setting(key string) string {
 	return readConfig()[key]
 }
 
-// loadVault returns the vault from SESH_KEY or ~/.sesh/key, or nil if there is none.
-func loadVault() (*vault.Vault, error) {
-	s := os.Getenv("SESH_KEY")
-	if s == "" {
-		b, err := os.ReadFile(filepath.Join(vaultDir(), "key"))
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-		s = string(b)
+func keyPath() string { return filepath.Join(vaultDir(), "key") }
+
+// fileKey returns the vault key in the vault's folder, or nil if it has none.
+func fileKey() (*token.Token, error) {
+	b, err := os.ReadFile(keyPath())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
 	}
-	k, err := token.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("vault key: %w", err)
+		return nil, err
 	}
-	return &vault.Vault{Key: k}, nil
+	k, err := token.Parse(string(b))
+	if err != nil {
+		return nil, fmt.Errorf("vault key in %s: %w", keyPath(), err)
+	}
+	return &k, nil
+}
+
+// loadVault returns the vault of SESH_KEY, else of the key in its folder, or
+// nil if there is none.
+func loadVault() (*vault.Vault, error) {
+	if s := os.Getenv("SESH_KEY"); s != "" {
+		k, err := token.Parse(s)
+		if err != nil {
+			return nil, fmt.Errorf("vault key in SESH_KEY: %w", err)
+		}
+		return &vault.Vault{Key: k}, nil
+	}
+	k, err := fileKey()
+	if k == nil || err != nil {
+		return nil, err
+	}
+	return &vault.Vault{Key: *k}, nil
 }
 
 func requireVault() (*vault.Vault, error) {
 	v, err := loadVault()
 	if err == nil && v == nil {
-		err = errors.New("no vault key: run sesh init, or set SESH_KEY")
+		err = fmt.Errorf("vault %s has no key: run sesh init%s, or set SESH_KEY", vaultName(), vaultArg())
 	}
 	return v, err
 }
 
 func storeURL() string { return setting("store") }
 
+func errNoStore() error {
+	return fmt.Errorf("vault %s has no storage: run sesh init%s, or set SESH_STORE", vaultName(), vaultArg())
+}
+
 // s3Config is an s3 store's settings.
-func s3Config() store.S3Config {
+func s3Config(setting func(key string) string) store.S3Config {
 	return store.S3Config{
 		AccessKeyID:     setting("aws_access_key_id"),
 		SecretAccessKey: setting("aws_secret_access_key"),
@@ -235,24 +265,32 @@ var checkAllBuckets bool
 // openStore opens the configured store. For a sesh server it authenticates
 // with the token derived from the vault key, if there is one.
 func openStore(ctx context.Context) (store.Store, error) {
-	u := storeURL()
-	if u == "" {
-		return nil, errors.New("no storage configured: run sesh init, or set SESH_STORE")
+	if storeURL() == "" {
+		return nil, errNoStore()
 	}
-	st, err := store.Open(u, s3Config())
+	st, err := openStoreOf(ctx, setting)
+	if err != nil {
+		return nil, err
+	}
+	if r, ok := st.(*store.Remote); ok {
+		if v, _ := loadVault(); v != nil {
+			r.Token = v.ServerToken()
+		}
+	}
+	return st, nil
+}
+
+// openStoreOf opens the store that settings describe.
+func openStoreOf(ctx context.Context, setting func(key string) string) (store.Store, error) {
+	st, err := store.Open(setting("store"), s3Config(setting))
 	if err != nil {
 		return nil, err
 	}
 	// An AWS bucket must not be public, which may have changed since init.
 	// Other S3-compatible stores have no Block Public Access to ask about.
 	if s, ok := st.(*store.S3); ok && (setting("aws_endpoint_url_s3") == "" || checkAllBuckets) {
-		if err := checkPrivate(ctx, s, u); err != nil {
+		if err := checkPrivate(ctx, s, setting("store")); err != nil {
 			return nil, err
-		}
-	}
-	if r, ok := st.(*store.Remote); ok {
-		if v, _ := loadVault(); v != nil {
-			r.Token = v.ServerToken()
 		}
 	}
 	return st, nil

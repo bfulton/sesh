@@ -42,6 +42,9 @@ func cmdList(args []string) error {
 	fs, offline := libraryFlags("list")
 	n := fs.Int("n", 20, "how many sessions to show")
 	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	return listSessions(os.Stdout, *n, *offline)
 }
 
@@ -97,14 +100,14 @@ func cmdShow(args []string) error {
 	fs, offline := libraryFlags("show")
 	size := fs.Int("budget", 1<<30, "maximum size in bytes")
 	fs.Parse(args)
-	if fs.NArg() != 1 {
+	if fs.NArg() == 0 {
 		return errors.New("usage: sesh show <session id or title words>")
 	}
 	lib, err := openLibrary(context.Background(), !*offline)
 	if err != nil {
 		return err
 	}
-	e, err := pickOne(lib, fs.Arg(0))
+	e, err := pickOne(lib, strings.Join(fs.Args(), " "))
 	if err != nil {
 		return err
 	}

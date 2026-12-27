@@ -123,16 +123,67 @@ func TestS3MissingObjectDenied(t *testing.T) {
 }
 
 func TestOpen(t *testing.T) {
-	if s, err := Open("file:///tmp/x", S3Config{}); err != nil || s.(*Dir).Root != "/tmp/x" {
-		t.Errorf("file URL: %v %v", s, err)
+	for _, u := range []string{"file:///tmp/x", "file://localhost/tmp/x"} {
+		if s, err := Open(u, S3Config{}); err != nil || s.(*Dir).Root != "/tmp/x" {
+			t.Errorf("Open(%s): %v %v", u, s, err)
+		}
 	}
 	if s, err := Open("https://sesh.example/", S3Config{}); err != nil || s.(*Remote).Base.Host != "sesh.example" {
 		t.Errorf("https URL: %v %v", s, err)
 	}
-	for _, bad := range []string{"file://", "s3://", "ftp://x", "nope"} {
-		if _, err := Open(bad, S3Config{}); err == nil {
-			t.Errorf("Open(%q) succeeded", bad)
+	for _, bad := range []string{"file://", "s3://", "ftp://x", "nope",
+		// Each would be another folder than the one it seems to name.
+		"file://~/sesh", "file://var/sesh", "file:///tmp/a#b", "file:///tmp/a?b", "file:sesh"} {
+		if s, err := Open(bad, S3Config{}); err == nil {
+			t.Errorf("Open(%q) = %+v", bad, s)
 		}
+	}
+}
+
+func TestFileURL(t *testing.T) {
+	for _, dir := range []string{"/tmp/x", "/home/100% al#ice?/.sesh/default/store", "/ü/a b/@:"} {
+		s, err := Open(FileURL(dir), S3Config{})
+		if err != nil || s.(*Dir).Root != dir {
+			t.Errorf("Open(FileURL(%q) = %q) = %+v, %v", dir, FileURL(dir), s, err)
+		}
+	}
+}
+
+// A store's URL can hold a password, which is never shown.
+func TestURLsAreShownWithoutPasswords(t *testing.T) {
+	for in, want := range map[string]string{
+		"https://user:pass@h.example/x": "https://…@h.example/x",
+		"https://user:p@ss@h.example":   "https://…@h.example",
+		"https://h.example/x@y":         "https://h.example/x@y",
+		"s3://bucket/pre@fix":           "s3://bucket/pre@fix",
+		"file:///home/me@work/store":    "file:///home/me@work/store",
+		"nope":                          "nope",
+	} {
+		if got := Redact(in); got != want {
+			t.Errorf("Redact(%q) = %q, want %q", in, got, want)
+		}
+	}
+	for _, bad := range []string{"ftp://user:hunter2@h", "https://user:hunter2@h:port", "https://user:hunter2@h/%zz", "https://user:hunter2 @h"} {
+		if _, err := Open(bad, S3Config{}); err == nil || strings.Contains(err.Error(), "hunter2") {
+			t.Errorf("Open(%q): %v", bad, err)
+		}
+	}
+}
+
+// An AWS bucket has a region, and there is no guessing it. Stores with an
+// endpoint of their own often have none.
+func TestS3Region(t *testing.T) {
+	c := S3Config{AccessKeyID: "id", SecretAccessKey: "secret"}
+	if _, err := NewS3("b", "", c); err == nil || !strings.Contains(err.Error(), "SESH_AWS_REGION") || !strings.Contains(err.Error(), "SESH_AWS_ENDPOINT_URL_S3") {
+		t.Errorf("no region and no endpoint: %v", err)
+	}
+	c.Endpoint = "https://account.r2.cloudflarestorage.com"
+	if s, err := NewS3("b", "", c); err != nil || s.Client.Options().Region != "auto" {
+		t.Errorf("an endpoint and no region: %v", err)
+	}
+	c.Endpoint, c.Region = "", "eu-west-1"
+	if s, err := NewS3("b", "", c); err != nil || s.Client.Options().Region != "eu-west-1" {
+		t.Errorf("a region and no endpoint: %v", err)
 	}
 }
 

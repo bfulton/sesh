@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -55,8 +56,12 @@ func cmdInit(args []string) error {
 			"Run sesh init on your own device, then run sesh env there and set its variables in the cloud environment's settings")
 	}
 
-	keyPath := filepath.Join(vaultDir(), "key")
+	ctx := context.Background()
 	v, err := loadVault()
+	if err != nil {
+		return err
+	}
+	kept, err := fileKey()
 	if err != nil {
 		return err
 	}
@@ -64,10 +69,13 @@ func cmdInit(args []string) error {
 	case *keyFlag != "":
 		k, err := token.Parse(*keyFlag)
 		if err != nil {
-			return fmt.Errorf("vault key: %w", err)
+			return fmt.Errorf("-key: %w", err)
 		}
 		if v != nil && v.Key != k {
-			return fmt.Errorf("a different vault key is already in %s; remove it first", keyPath)
+			if os.Getenv("SESH_KEY") != "" {
+				return errors.New("SESH_KEY is set to a different vault key; unset it first")
+			}
+			return fmt.Errorf("%s holds a different vault key: give this vault another name, or move that file away first", keyPath())
 		}
 		v = &vault.Vault{Key: k}
 	case v == nil:
@@ -77,97 +85,195 @@ func cmdInit(args []string) error {
 		}
 		v = &vault.Vault{Key: k}
 	}
-	if err := os.MkdirAll(vaultDir(), 0o700); err != nil {
-		return err
-	}
-	if os.Getenv("SESH_KEY") == "" {
-		if err := os.WriteFile(keyPath, []byte(v.Key.String()+"\n"), 0o600); err != nil {
-			return err
-		}
-	}
+
 	cfg := readConfig()
+	before := cfg["store"]
+	var target awsTarget
 	switch {
 	case *awsFlag != "":
-		t, err := parseAWSTarget(*awsFlag, vaultName())
-		if err != nil {
+		if target, err = parseAWSTarget(*awsFlag, vaultName()); err != nil {
 			return err
 		}
-		if err := setupAWS(context.Background(), cfg, t, *regionFlag); err != nil {
+		if err := setupAWS(ctx, cfg, target, *regionFlag, v.ID()); err != nil {
 			return err
 		}
 	case *storeFlag != "":
-		if _, err := store.Open(*storeFlag, s3Config()); err != nil {
+		if err := setStore(ctx, cfg, *storeFlag); err != nil {
 			return err
 		}
-		cfg["store"] = *storeFlag
-	case cfg["store"] == "":
-		cfg["store"] = "file://" + filepath.Join(vaultDir(), "store")
+	case before == "":
+		cfg["store"] = store.FileURL(filepath.Join(vaultDir(), "store"))
 	}
-	// Saved before checking, so that new credentials aren't lost if the
-	// check fails.
+
+	// Written only now, so that a refused init leaves nothing behind; and
+	// before the new access key is checked, so that it isn't lost if the
+	// check fails, since AWS shows it once.
+	if err := os.MkdirAll(vaultDir(), 0o700); err != nil {
+		return err
+	}
+	os.Chmod(vaultDir(), 0o700) // a folder made by hand may be open to others
+	if kept == nil {
+		if err := writePrivate(keyPath(), []byte(v.Key.String()+"\n")); err != nil {
+			return err
+		}
+		kept = &v.Key
+	}
 	if err := writeConfig(cfg); err != nil {
 		return err
 	}
 	if *awsFlag != "" {
-		if err := checkS3(context.Background(), cfg); err != nil {
+		if err := checkS3(ctx, cfg, target, v.ID()); err != nil {
 			return err
 		}
+		fmt.Printf("IAM user %s can read and write %s, and nothing else.\n", target.userName(), target.storeURL())
+	}
+
+	where := keyPath()
+	if *kept != v.Key {
+		where = "SESH_KEY"
+		fmt.Printf("Note: SESH_KEY is set, and overrides the key in %s.\n", keyPath())
 	}
 	for _, k := range configKeys {
-		if os.Getenv(k.env) != "" && cfg[k.key] != "" {
+		if s3Setting(k.key) && !strings.HasPrefix(cfg["store"], "s3:") {
+			continue
+		}
+		if val := os.Getenv(k.env); val != "" && val != cfg[k.key] {
 			fmt.Printf("Note: %s is set, and overrides the vault's %s.\n", k.env, k.key)
 		}
 	}
+	fmt.Printf("Vault %q set up.\nStorage: %s\n", vaultName(), store.Redact(cfg["store"]))
 	if inClaude() {
-		where := keyPath
-		if os.Getenv("SESH_KEY") != "" {
-			where = "SESH_KEY"
-		}
-		fmt.Printf(`Vault %q set up. Storage: %s
-The vault key is in %s. It isn't printed here: this session's transcript
-would keep it. For the settings of a cloud environment, run sesh env in your
-own terminal.
-`, vaultName(), redactURL(cfg["store"]), where)
-		return nil
+		fmt.Printf("The vault key is in %s. It isn't printed here: this session's transcript would keep it.\n", where)
+	} else {
+		fmt.Printf("Vault key:\n%s\n\nKeep it safe: it is the only way to read your sessions. Anyone with it can.\n", v.Key)
 	}
-	fmt.Printf(`Vault %q set up.
-Vault key:
-%s
+	fmt.Print(nextSteps(before, cfg["store"]))
+	return nil
+}
 
-Keep it safe: it is the only way to read your sessions. Anyone with it can.
-Storage: %s
+// setStore makes url cfg's store, with the S3 settings of the SESH_
+// variables, so that they needn't be set for every command, and without those
+// of the store before it. It refuses a store that sesh can't use.
+func setStore(ctx context.Context, cfg map[string]string, url string) error {
+	moved := cfg["store"] != "" && cfg["store"] != url
+	for _, k := range configKeys {
+		if !s3Setting(k.key) {
+			continue
+		}
+		if moved {
+			delete(cfg, k.key)
+		}
+		if val := os.Getenv(k.env); val != "" && strings.HasPrefix(url, "s3:") {
+			cfg[k.key] = val
+		}
+	}
+	cfg["store"] = url
+	_, err := openStoreOf(ctx, func(key string) string { return cfg[key] })
+	return err
+}
 
-On another device:      copy the folder %s to the same place
-In Claude Code cloud:   run sesh env, and set its variables in your environment's settings
-`, vaultName(), v.Key, cfg["store"], vaultDir())
+// nextSteps says how to go on once the vault is set up. before is the store
+// it had until now, if any.
+func nextSteps(before, storage string) string {
+	var b strings.Builder
+	b.WriteString("\n")
+	if vaultArg() != "" {
+		fmt.Fprintf(&b, "To use this vault:      set SESH_VAULT=%s\n", vaultName())
+	}
+	if before != "" && before != storage {
+		fmt.Fprintf(&b, "Sessions saved so far:  they stay in %s;\n"+
+			"                        sesh sync saves every session on this device to the new storage\n", store.Redact(before))
+	}
+	if strings.HasPrefix(storage, "file:") {
+		fmt.Fprintf(&b, `This storage is a folder, which cloud sessions can't reach, nor other devices
+unless they share it. For storage they can reach, run sesh init -aws BUCKET%s,
+or sesh init -store URL%s with an s3:// or https:// URL.
+`, vaultArg(), vaultArg())
+	} else {
+		fmt.Fprintf(&b, "On another device:      copy the folder %s to the same place\n"+
+			"In Claude Code cloud:   run sesh env%s in your own terminal, and set its variables in\n"+
+			"                        your environment's settings\n", vaultDir(), vaultArg())
+	}
+	return b.String()
+}
+
+// forVault returns the subcommand name, which runs f on the vault its only
+// argument names, else on the current one.
+func forVault(name string, f func() error) func([]string) error {
+	return func(args []string) error {
+		fs := flag.NewFlagSet(name, flag.ExitOnError)
+		fs.Usage = func() { fmt.Fprintf(fs.Output(), "usage: sesh %s [VAULT]\n", name) }
+		fs.Parse(args)
+		if fs.NArg() > 1 {
+			return fmt.Errorf("%s takes one vault name, not %q too", name, fs.Arg(1))
+		}
+		if fs.NArg() == 1 {
+			if err := checkVaultName(fs.Arg(0)); err != nil {
+				return err
+			}
+			vaultOverride = fs.Arg(0)
+			defer func() { vaultOverride = "" }()
+		}
+		return f()
+	}
+}
+
+// noArgs refuses arguments that a command would otherwise ignore, such as
+// the name of a vault.
+func noArgs(fs *flag.FlagSet) error {
+	if fs.NArg() > 0 {
+		return fmt.Errorf("%s takes no argument %q; the vault is SESH_VAULT, else %q", fs.Name(), fs.Arg(0), defaultVault)
+	}
 	return nil
 }
 
 // cmdEnv prints the variables that set up a cloud environment with this
 // device's vault.
-func cmdEnv([]string) error {
+func cmdEnv() error {
 	if inClaude() {
-		return errors.New("not printing the vault key and credentials inside a Claude Code session: its transcript would keep them. Run sesh env in your own terminal")
+		return fmt.Errorf("not printing the vault key and credentials inside a Claude Code session: its transcript would keep them. Run sesh env%s in your own terminal", vaultArg())
 	}
 	v, err := requireVault()
 	if err != nil {
 		return err
 	}
+	if storeURL() == "" {
+		return errNoStore()
+	}
 	if strings.HasPrefix(storeURL(), "file:") {
-		return fmt.Errorf("the store %s is on this device, out of a cloud session's reach: run sesh init -aws, or -store with an s3:// or https:// URL", storeURL())
+		return fmt.Errorf("the storage %s is a folder, out of a cloud session's reach: run sesh init -aws BUCKET%s, or sesh init -store URL%s with an s3:// or https:// URL", storeURL(), vaultArg(), vaultArg())
+	}
+	if vaultName() != defaultVault {
+		fmt.Printf("SESH_VAULT=%s\n", vaultName())
 	}
 	fmt.Printf("SESH_KEY=%s\n", v.Key)
 	for _, k := range configKeys {
 		if val := setting(k.key); val != "" {
-			fmt.Printf("%s=%s\n", k.env, val)
+			fmt.Printf("%s=%s\n", k.env, dotenv(val))
 		}
 	}
 	return nil
 }
 
-func cmdKey([]string) error {
+// plainValue matches a value that means the same in a .env file and a shell
+// without quotes.
+var plainValue = regexp.MustCompile(`^[A-Za-z0-9_./:+=@%,-]*$`)
+
+// dotenv quotes a value for a .env file if it needs that: without quotes, a
+// # starts a comment.
+func dotenv(v string) string {
+	switch {
+	case plainValue.MatchString(v):
+		return v
+	case strings.Contains(v, "'"):
+		return `"` + v + `"`
+	}
+	return "'" + v + "'"
+}
+
+func cmdKey() error {
 	if inClaude() {
-		return errors.New("not printing the vault key inside a Claude Code session: its transcript would keep it. Run sesh key in your own terminal")
+		return fmt.Errorf("not printing the vault key inside a Claude Code session: its transcript would keep it. Run sesh key%s in your own terminal", vaultArg())
 	}
 	v, err := requireVault()
 	if err != nil {
@@ -177,7 +283,7 @@ func cmdKey([]string) error {
 	return nil
 }
 
-func cmdStatus([]string) error {
+func cmdStatus() error {
 	fmt.Print(statusText())
 	return nil
 }
@@ -188,6 +294,9 @@ func cmdSave(args []string) error {
 	sid := fs.String("session", "", "session id (default: the transcript's, or this Claude Code session's)")
 	dir := fs.String("dir", ".", "working directory to capture")
 	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	if *tpath == "" {
 		if *sid == "" {
 			*sid = os.Getenv("CLAUDE_CODE_SESSION_ID")
@@ -289,10 +398,10 @@ func cmdRestore(args []string) error {
 	size := fs.Int("budget", budget(), "maximum size of the rendered history in bytes")
 	out := fs.String("o", "", "also write the rendered history to this file")
 	fs.Parse(args)
-	if fs.NArg() != 1 {
+	if fs.NArg() == 0 {
 		usage()
 	}
-	return restoreSession(os.Stdout, os.Stderr, fs.Arg(0), *dir, *size, *out)
+	return restoreSession(os.Stdout, os.Stderr, strings.Join(fs.Args(), " "), *dir, *size, *out)
 }
 
 // restoreSession restores the session target names into dir, writing a

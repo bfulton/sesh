@@ -93,14 +93,6 @@ func TestKeyStaysOutOfSessions(t *testing.T) {
 		t.Errorf("key in a terminal: %v, %q", err, out)
 	}
 
-	// With the key in SESH_KEY, which init doesn't write to a file, it says so.
-	other := t.TempDir()
-	t.Setenv("SESH_HOME", other)
-	t.Setenv("SESH_KEY", key)
-	claudeEnv(t, true, false)
-	if out, _, err := runCmd(t, "init"); err != nil || !strings.Contains(out, "SESH_KEY") || strings.Contains(out, filepath.Join(other, "default", "key")) {
-		t.Errorf("init with SESH_KEY inside Claude Code: %v\n%s", err, out)
-	}
 }
 
 // Locally a restore writes a session that claude --resume continues. In a
@@ -147,6 +139,20 @@ func TestRestoreLocalAndCloud(t *testing.T) {
 	}
 	if !strings.HasPrefix(out, "claude --resume ") || strings.Contains(out, "Crockford") {
 		t.Errorf("local restore printed:\n%s", out)
+	}
+	// The words of a title need no quotes, and all of them count.
+	for _, cmd := range []string{"restore", "show"} {
+		if out, _, err := runCmd(t, cmd, "alphabet", "for", "share"); err != nil || out == "" {
+			t.Errorf("sesh %s alphabet for share: %v", cmd, err)
+		}
+		if _, _, err := runCmd(t, cmd, "alphabet", "for", "zebras"); err == nil || !strings.Contains(err.Error(), `"alphabet for zebras"`) {
+			t.Errorf("sesh %s alphabet for zebras: %v, want no match", cmd, err)
+		}
+	}
+	os.RemoveAll(projects)
+	out, _, err = runCmd(t, "restore", "-dir", dir, "abcdef")
+	if err != nil {
+		t.Fatal(err)
 	}
 	if m, _ := filepath.Glob(filepath.Join(projects, "*", "*.jsonl")); len(m) != 1 {
 		t.Errorf("local restore wrote %d native sessions, want 1", len(m))

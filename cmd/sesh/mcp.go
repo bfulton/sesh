@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +21,12 @@ import (
 // recent ones and read one as a quoted record. Add it to Claude Code with:
 //
 //	claude mcp add sesh -- sesh mcp
-func cmdMCP([]string) error {
+func cmdMCP(args []string) error {
+	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
+	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	srv := &mcpServer{}
 	return srv.serve(os.Stdin, os.Stdout)
 }

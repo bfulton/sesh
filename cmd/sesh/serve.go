@@ -18,6 +18,9 @@ func cmdServe(args []string) error {
 	addr := fs.String("addr", ":8080", "address to listen on")
 	dir := fs.String("dir", filepath.Join(seshHome(), "server"), "where to keep objects")
 	fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("serve takes no argument %q", fs.Arg(0))
+	}
 	srv, err := server.New(*dir)
 	if err != nil {
 		return err

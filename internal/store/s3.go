@@ -31,7 +31,7 @@ type S3 struct {
 type S3Config struct {
 	AccessKeyID, SecretAccessKey string // required
 	SessionToken                 string // for temporary credentials
-	Region                       string // default "auto"
+	Region                       string // the bucket's, required for AWS; default "auto" with an Endpoint
 	Endpoint                     string // for stores other than AWS, such as R2 or MinIO
 	PathStyle                    bool   // for stores that need path-style addressing
 	AccountID                    string // if set, the AWS account that must own the bucket
@@ -41,6 +41,9 @@ type S3Config struct {
 func NewS3(bucket, prefix string, c S3Config) (*S3, error) {
 	if c.AccessKeyID == "" || c.SecretAccessKey == "" {
 		return nil, errors.New("an s3 store needs credentials: run sesh init -aws, or set SESH_AWS_ACCESS_KEY_ID and SESH_AWS_SECRET_ACCESS_KEY")
+	}
+	if c.Region == "" && c.Endpoint == "" {
+		return nil, errors.New("an s3 store on AWS needs its bucket's region: set SESH_AWS_REGION. Another S3-compatible store needs its endpoint: set SESH_AWS_ENDPOINT_URL_S3")
 	}
 	o := s3.Options{
 		Region:       "auto",

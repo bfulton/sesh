@@ -114,6 +114,9 @@ func cmdSync(args []string) error {
 	fs := flag.NewFlagSet("sync", flag.ExitOnError)
 	quiet := fs.Bool("q", false, "print only errors")
 	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	n, err := syncOnce(context.Background(), *quiet)
 	if err == nil && !*quiet {
 		fmt.Printf("sesh: %d sessions saved\n", n)
@@ -186,6 +189,9 @@ func cmdWatch(args []string) error {
 	fs := flag.NewFlagSet("watch", flag.ExitOnError)
 	every := fs.Duration("every", time.Minute, "how often to look for changed sessions")
 	fs.Parse(args)
+	if err := noArgs(fs); err != nil {
+		return err
+	}
 	fmt.Fprintf(os.Stderr, "sesh: saving changed sessions every %s\n", *every)
 	for {
 		if n, err := syncOnce(context.Background(), true); err != nil {

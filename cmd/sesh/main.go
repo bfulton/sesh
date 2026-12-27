@@ -28,9 +28,9 @@ Set up:
                                 ... with storage in S3: makes the bucket if
                                 needed, and an IAM user for the vault alone
   sesh init -store URL [VAULT]  ... with storage you already have
-  sesh env                      print the variables for a cloud environment
-  sesh key                      print your vault key
-  sesh status                   show the vault, storage and last hook run
+  sesh env [VAULT]              print the variables for a cloud environment
+  sesh key [VAULT]              print your vault key
+  sesh status [VAULT]           show the vault, storage and last hook run
   sesh version                  print this binary's version
 
 Keep:
@@ -62,9 +62,9 @@ override them.`
 // subcommands maps each subcommand to its function.
 var subcommands = map[string]func([]string) error{
 	"init":    cmdInit,
-	"key":     cmdKey,
-	"env":     cmdEnv,
-	"status":  cmdStatus,
+	"key":     forVault("key", cmdKey),
+	"env":     forVault("env", cmdEnv),
+	"status":  forVault("status", cmdStatus),
 	"save":    cmdSave,
 	"restore": cmdRestore,
 	"sync":    cmdSync,
