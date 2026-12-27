@@ -3,6 +3,7 @@ package archive
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -73,6 +74,42 @@ func TestRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(out.Manifest.Deleted, in.Manifest.Deleted) || !out.Manifest.SavedAt.Equal(in.Manifest.SavedAt) {
 		t.Error("manifest differs after round trip")
+	}
+}
+
+// A file name on Linux is any bytes. The manifest's JSON can't hold them all.
+func TestNameThatIsNotUTF8(t *testing.T) {
+	k := key(t)
+	in := sample()
+	in.Patches["caf\xe9.txt"] = []byte("a patch\n")
+	in.Memory["caf\xe9.md"] = []byte("a note\n")
+	in.Files["tool-results/caf\xe9.txt"] = []byte("an output\n")
+	blob, err := Seal(in, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := Open(blob, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(out.Patches, in.Patches) || !reflect.DeepEqual(out.Memory, in.Memory) || !reflect.DeepEqual(out.Files, in.Files) {
+		t.Errorf("after a round trip: %q, %q, %q", out.Patches, out.Memory, out.Files)
+	}
+}
+
+// A whole archive in another format isn't damaged, so nothing may replace it.
+func TestUnreadable(t *testing.T) {
+	k := key(t)
+	gcm, err := newGCM(k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := Open(gcm.Seal(nonce, nonce, []byte("of a later version"), nil), k); !errors.Is(err, ErrUnreadable) || errors.Is(err, ErrDamaged) {
+		t.Errorf("another format: %v", err)
+	}
+	if _, err := Open([]byte("cut short"), k); errors.Is(err, ErrUnreadable) || !errors.Is(err, ErrDamaged) {
+		t.Errorf("cut short: %v", err)
 	}
 }
 

@@ -3,6 +3,7 @@ package sesh
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bfulton/sesh/internal/store"
 	"github.com/bfulton/sesh/internal/token"
+	"github.com/bfulton/sesh/internal/transcript"
 	"github.com/bfulton/sesh/internal/vault"
 )
 
@@ -435,5 +437,83 @@ func TestSessionFilesTravel(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(newSide, "ccr-tip.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("ccr-tip.json was copied: %v", err)
+	}
+}
+
+// Claude Code keeps one folder of notes for a repository, which sessions in
+// its subfolders and linked worktrees use too.
+func TestMemoryOfRepository(t *testing.T) {
+	dst := repo(t)()
+	src, err := filepath.EvalSymlinks(repo(t)())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(t.TempDir(), "tree")
+	run(t, src, "git", "worktree", "add", "-q", "-b", "feat", tree)
+	st := &store.Dir{Root: t.TempDir()}
+	home, home2 := t.TempDir(), t.TempDir()
+	notes := filepath.Join(transcript.ProjectDir(home, src), "memory")
+	os.MkdirAll(notes, 0o700)
+	os.WriteFile(filepath.Join(notes, "MEMORY.md"), []byte("- prefers Go\n"), 0o600)
+	os.MkdirAll(filepath.Join(src, "api"), 0o755)
+	os.MkdirAll(filepath.Join(dst, "api"), 0o755)
+	var o SaveOptions
+	restored := func(what string) {
+		t.Helper()
+		save, err := Save(context.Background(), o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.Last = &save.Last
+		res, err := Restore(context.Background(), RestoreOptions{Store: st, Token: save.Token, Dir: filepath.Join(dst, "api"), Native: true, Home: home2})
+		if err != nil || res.NativeErr != "" {
+			t.Fatal(err, res.NativeErr)
+		}
+		there := filepath.Join(transcript.ProjectDir(home2, dst), "memory", "MEMORY.md")
+		if b, _ := os.ReadFile(there); string(b) != "- prefers Go\n" {
+			t.Errorf("%s: the notes restored are %q", what, b)
+		}
+		os.Remove(there)
+	}
+	for _, dir := range []string{src, filepath.Join(src, "api"), tree} {
+		tpath := filepath.Join(transcript.ProjectDir(home, dir), "s.jsonl")
+		os.MkdirAll(filepath.Dir(tpath), 0o700)
+		in := func(cwd string) string {
+			return fmt.Sprintf(`{"type":"user","cwd":%q,"message":{"content":"hi"}}`+"\n", cwd)
+		}
+		os.WriteFile(tpath, []byte(in(dir)+in(dst)), 0o600) // Claude changed to another repository
+		o = SaveOptions{Store: st, SessionID: "s", TranscriptPath: tpath, Dir: dst, TokenDir: t.TempDir()}
+		restored("in " + dir)
+	}
+	run(t, src, "git", "worktree", "remove", tree)
+	o.SkipWorktree = true
+	restored("in a worktree since removed")
+}
+
+// The folders that Claude Code 2.1.358 names in each of these.
+func TestMemoryDir(t *testing.T) {
+	src := repo(t)()
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(t, base, "git", "clone", "-q", src, "main")
+	main := filepath.Join(base, "main")
+	os.MkdirAll(filepath.Join(main, "api"), 0o755)
+	run(t, main, "git", "worktree", "add", "-q", "-b", "feat", filepath.Join(base, "tree"))
+	run(t, main, "git", "-c", "protocol.file.allow=always", "submodule", "-q", "add", src, "vendor")
+	os.MkdirAll(filepath.Join(main, "vendor", "in"), 0o755)
+	run(t, base, "git", "clone", "-q", "--bare", src, "lib.git")
+	run(t, filepath.Join(base, "lib.git"), "git", "worktree", "add", "-q", filepath.Join(base, "bare"), "main")
+	os.MkdirAll(filepath.Join(base, "plain", "sub"), 0o755)
+	for dir, top := range map[string]string{"main": "main", "main/api": "main", "tree": "main", "main/vendor": "main/vendor",
+		"main/vendor/in": "main/vendor", "bare": "lib.git", "plain": "plain", "plain/sub": "plain/sub", "gone": "gone"} {
+		got := memoryDir(transcript.ProjectDir("/h", filepath.Join(base, dir)), filepath.Join(base, dir))
+		if want := filepath.Join(transcript.ProjectDir("/h", filepath.Join(base, top)), "memory"); got != want {
+			t.Errorf("%s: %s, want %s", dir, got, want)
+		}
+	}
+	if got := memoryDir("/h/project", ""); got != filepath.Join("/h/project", "memory") {
+		t.Errorf("without a folder: %s", got)
 	}
 }

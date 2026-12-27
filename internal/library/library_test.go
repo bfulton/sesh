@@ -2,6 +2,8 @@ package library
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -343,6 +345,7 @@ func TestPullWithoutAnArchive(t *testing.T) {
 	key, _ := token.New()
 	v := &vault.Vault{Key: key}
 	var archive string
+	var tok token.Token
 	for _, id := range []string{"kept", "deleted"} {
 		p := filepath.Join(tmp, id+".jsonl")
 		os.WriteFile(p, []byte(`{"type":"user","message":{"role":"user","content":"Hello from `+id+`."}}`+"\n"), 0o600)
@@ -350,9 +353,15 @@ func TestPullWithoutAnArchive(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		archive = filepath.Join(st.Root, filepath.FromSlash(vault.ArchiveName(saved.Token)))
+		tok, archive = saved.Token, filepath.Join(st.Root, filepath.FromSlash(vault.ArchiveName(saved.Token)))
 	}
 	for _, change := range []func() error{
+		func() error { // whole, but not in a format this version knows
+			block, _ := aes.NewCipher(tok.Key())
+			gcm, _ := cipher.NewGCM(block)
+			nonce := make([]byte, gcm.NonceSize())
+			return os.WriteFile(archive, gcm.Seal(nonce, nonce, []byte("of a later version"), nil), 0o600)
+		},
 		func() error { return os.Truncate(archive, 0) },
 		func() error { return os.Remove(archive) },
 	} {
@@ -361,7 +370,7 @@ func TestPullWithoutAnArchive(t *testing.T) {
 		}
 		lib, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true)
 		if err != nil || len(lib.Entries) != 1 || lib.Entries[0].Session != "kept" || lib.Skipped != 1 {
-			t.Fatalf("with an archive cut short or deleted: %v, %+v", err, lib)
+			t.Fatalf("with an archive that can't be read: %v, %+v", err, lib)
 		}
 	}
 	os.Mkdir(archive, 0o700) // can't be read, but is there

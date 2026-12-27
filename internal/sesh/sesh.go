@@ -7,8 +7,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -61,12 +64,12 @@ type SaveOptions struct {
 type SaveResult struct {
 	Token    token.Token
 	Manifest archive.Manifest
-	Turns    int    // user and assistant messages in the transcript
-	Worktree string // why the working copy was not captured, if it wasn't
-	Kept     bool   // whether the last save's working copy stays instead
-	Pushed   bool   // whether the base commit is on a remote
-	Skipped  int    // session files left out to keep the save under maxSessionFiles
-	Redacted int    // placeholders that replaced secrets
+	Turns    int      // user and assistant messages in the transcript
+	Worktree string   // why the working copy was not captured, if it wasn't
+	Kept     bool     // whether the last save's working copy stays instead
+	Pushed   bool     // whether the base commit is on a remote
+	Skipped  []string // session files left out to keep the save under maxSessionFiles
+	Redacted int      // placeholders that replaced secrets
 	Entry    *vault.Entry
 	Last     LastSave
 }
@@ -101,10 +104,6 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	if o.Now.IsZero() {
 		o.Now = time.Now()
 	}
-	last, mine, err := replaced(ctx, o, tok, data)
-	if err != nil {
-		return nil, err
-	}
 	a := &archive.Archive{
 		Manifest: archive.Manifest{
 			Source:  "claude-code",
@@ -116,19 +115,34 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		Transcript: data,
 	}
 	res := &SaveResult{Token: tok, Last: LastSave{SavedAt: a.Manifest.SavedAt, Size: len(data), Sum: sum(data)}}
-	if a.Memory, err = readMemory(filepath.Join(filepath.Dir(o.TranscriptPath), "memory")); err != nil {
+	memory := memoryDir(filepath.Dir(o.TranscriptPath), transcript.Folder(o.TranscriptPath, data))
+	if a.Memory, err = readMemory(memory); err != nil {
 		return nil, fmt.Errorf("reading memory folder: %w", err)
 	}
 	side := strings.TrimSuffix(o.TranscriptPath, ".jsonl")
 	if a.Files, res.Skipped, err = readSessionFiles(side); err != nil {
 		return nil, fmt.Errorf("reading session folder: %w", err)
 	}
+	for _, p := range sortedKeys(a.Files) {
+		res.Last.Files = append(res.Last.Files, archive.FileName(p))
+	}
+	for _, p := range sortedKeys(a.Memory) {
+		res.Last.Files, res.Last.MemoryDir = append(res.Last.Files, archive.MemoryName(p)), memory
+	}
+	last, mine, err := replaced(ctx, o, tok, a, memory)
+	if err != nil {
+		return nil, err
+	}
 	kept := &archive.Archive{} // what may stay of the last save
 	if last != nil {
 		kept.Transcript, kept.Files, kept.Memory = last.Transcript, last.Files, last.Memory
 		kept.Manifest.Redacted = last.Manifest.Redacted
+		if mine && o.Last.MemoryDir == memory { // what was here then, and isn't now, was deleted
+			maps.DeleteFunc(kept.Memory, func(p string, _ []byte) bool { return slices.Contains(o.Last.Files, archive.MemoryName(p)) })
+		}
 	}
-	if err := takeWorktree(ctx, o, a, kept, last, mine, res); err != nil {
+	ours, err := takeWorktree(ctx, o, a, kept, last, res)
+	if err != nil {
 		return nil, err
 	}
 	if !o.KeepSecrets {
@@ -137,6 +151,11 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		}
 	}
 	merge(a, kept, res)
+	if ours {
+		res.Last.Work = work(a)
+	} else if res.Kept {
+		res.Last.Kept = true
+	}
 	if len(a.Files) > 0 {
 		if a.Manifest.SessionDir, err = filepath.Abs(side); err != nil {
 			return nil, err
@@ -358,7 +377,7 @@ func Restore(ctx context.Context, o RestoreOptions) (*RestoreResult, error) {
 			})
 		}
 		if err == nil {
-			err = writeMemory(filepath.Join(filepath.Dir(res.NativePath), "memory"), a.Memory)
+			err = writeMemory(memoryDir(filepath.Dir(res.NativePath), absDir(o.Dir)), a.Memory)
 		}
 		if err != nil {
 			res.NativeErr = err.Error()
@@ -411,6 +430,24 @@ func absDir(dir string) string {
 	return dir
 }
 
+// memoryDir returns the project memory folder of the sessions that belong to
+// folder, whose transcripts are in project. Claude Code keeps one for each
+// repository, beside the transcripts of the sessions at its top, for those in
+// its subfolders and linked worktrees too.
+func memoryDir(project, folder string) string {
+	cmd := exec.Command("git", "rev-parse", "--show-cdup", "--path-format=absolute", "--git-dir", "--git-common-dir")
+	cmd.Dir = folder
+	out, err := cmd.Output()
+	if f := strings.Split(string(out), "\n"); folder != "" && err == nil && len(f) > 2 {
+		top := filepath.Join(folder, f[0])
+		if f[1] != f[2] { // a linked worktree
+			top = strings.TrimSuffix(f[2], "/.git") // one of a bare repository is named by that
+		}
+		project = filepath.Join(filepath.Dir(project), filepath.Base(transcript.ProjectDir("", top)))
+	}
+	return filepath.Join(project, "memory")
+}
+
 // maxMemory caps the memory folder carried in a save.
 const maxMemory = 8 << 20
 
@@ -452,8 +489,8 @@ var maxSessionFiles = 64 << 20
 
 // readSessionFiles reads the parts of a session's folder that belong to its
 // history (transcript.SideDirs), smallest first, leaving out files past
-// maxSessionFiles. It returns how many were left out.
-func readSessionFiles(dir string) (map[string][]byte, int, error) {
+// maxSessionFiles. It returns the names of those in the archive.
+func readSessionFiles(dir string) (files map[string][]byte, skipped []string, err error) {
 	type file struct {
 		rel  string
 		size int64
@@ -483,16 +520,15 @@ func readSessionFiles(dir string) (map[string][]byte, int, error) {
 			return nil
 		})
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, err
 		}
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].size < found[j].size })
-	files := map[string][]byte{}
+	files = map[string][]byte{}
 	var total int64
-	skipped := 0
 	for _, f := range found {
 		if total+f.size > int64(maxSessionFiles) {
-			skipped++
+			skipped = append(skipped, archive.FileName(f.rel))
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(f.rel)))
@@ -500,7 +536,7 @@ func readSessionFiles(dir string) (map[string][]byte, int, error) {
 			continue // removed since the walk
 		}
 		if err != nil {
-			return nil, 0, err
+			return nil, nil, err
 		}
 		total += int64(len(data))
 		files[f.rel] = data

@@ -570,8 +570,11 @@ func saveSummary(r *sesh.SaveResult) string {
 			s += " (base commit not pushed; restore needs it on the target)"
 		}
 	}
-	if r.Skipped > 0 {
-		s += fmt.Sprintf("; %d large tool outputs left out", r.Skipped)
+	if len(r.Manifest.LeftOut) > 0 {
+		s += "; " + leftOut(r.Manifest.LeftOut)
+	}
+	if len(r.Skipped) > 0 {
+		s += fmt.Sprintf("; %d large tool outputs left out", len(r.Skipped))
 	}
 	switch r.Redacted {
 	case 0:
@@ -602,6 +605,9 @@ func worktreeSummary(r *sesh.RestoreResult) string {
 	}
 	s := fmt.Sprintf("working copy restored on branch %s (%d changed, %d deleted files).",
 		r.Branch, len(r.Manifest.Patches), len(r.Manifest.Deleted))
+	if len(r.Manifest.LeftOut) > 0 {
+		s += "\nThe save doesn't have all of it: " + leftOut(r.Manifest.LeftOut) + "."
+	}
 	var redacted []string
 	for _, p := range r.Manifest.Patches {
 		if r.Manifest.Redacted[archive.PatchName(p)] > 0 {
@@ -612,6 +618,15 @@ func worktreeSummary(r *sesh.RestoreResult) string {
 		s += "\nSecrets in these files were replaced by placeholders when the session was saved: " + strings.Join(redacted, ", ")
 	}
 	return s
+}
+
+// leftOut names what of a working copy isn't in its save.
+func leftOut(names []string) string {
+	s := "left out, as too large or a repository of its own: "
+	if more := len(names) - 5; more > 0 {
+		return s + strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", more)
+	}
+	return s + strings.Join(names, ", ")
 }
 
 func shortID(id string) string {

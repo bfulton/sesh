@@ -2,6 +2,9 @@ package sesh
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -111,7 +114,7 @@ func TestSaveInNewContainer(t *testing.T) {
 	first.write("s/subagents/agent-a.jsonl", said("a1 look", "a2 found"))
 	title := `{"type":"custom-title","customTitle":"The plan"}` + "\n"
 	res, _ := first.save(title + said("u1 first words", "u2 more", "u3 summary", "u4 then"))
-	if res.Kept || res.Last.Kept || res.Last.Away || !res.Last.Worktree {
+	if res.Kept || res.Last.Kept || res.Last.Work == "" {
 		t.Errorf("first save: %+v", res)
 	}
 
@@ -162,7 +165,7 @@ func TestSaveInNewContainer(t *testing.T) {
 	run(t, dst, "git", "push", "-q", "origin", "main")
 	res, a = second.save(rebuilt + said("u6 on", "u7 committed"))
 	check("after a commit", res, a, all+said("u6 on", "u7 committed"), 0, "")
-	if a.Manifest.Base == base || res.Last.Away {
+	if a.Manifest.Base == base || res.Last.Work == "" {
 		t.Errorf("after a commit: base %s, %+v", a.Manifest.Base, res.Last)
 	}
 	os.WriteFile(filepath.Join(dst, "app.txt"), []byte("v3\n"), 0o644)
@@ -192,7 +195,7 @@ func TestSaveNewChangesInNewContainer(t *testing.T) {
 		}
 	}
 	os.WriteFile(filepath.Join(dst, "new.txt"), []byte("new\n"), 0o644)
-	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || res.Last.Away || len(a.Patches) != 1 || a.Patches["new.txt"] == nil {
+	if res, a := d.save(said("u1 one", "u2 two")); res.Kept || res.Last.Work == "" || len(a.Patches) != 1 || a.Patches["new.txt"] == nil {
 		t.Errorf("after a change: %+v", res)
 	}
 	os.Remove(filepath.Join(dst, "new.txt"))
@@ -222,6 +225,75 @@ func TestSaveNewChangesInNewContainer(t *testing.T) {
 	}
 }
 
+// A pull or a checkout is no work of the session: what the old container
+// hadn't committed stays in the save. A commit made here is, even if the
+// session pushes it before its first save here.
+func TestSaveKeepsWorktreeWithoutNewWork(t *testing.T) {
+	v, st := testVault(t)
+	clone := repo(t)
+	src, other := clone(), clone()
+	run(t, src, "git", "checkout", "-q", "-b", "work")
+	commit(t, src, "pushed.txt", "pushed\n")
+	run(t, src, "git", "push", "-q", "-u", "origin", "work")
+	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v2\n"), 0o644)
+	newDevice(t, st, v, src).save(said("u1 one"))
+
+	dst, late := clone(), clone()
+	d := newDevice(t, st, v, dst)
+	for i, do := range [][]string{{"status"}, {"checkout", "-q", "work"}, {"checkout", "-q", "main"}, {"pull", "-q"}} {
+		if do[0] == "pull" {
+			commit(t, other, "theirs.txt", "theirs\n")
+			run(t, other, "git", "push", "-q", "origin", "main")
+		}
+		run(t, dst, append([]string{"git"}, do...)...)
+		if res, a := d.save(said("u1 one", fmt.Sprintf("v%d on", i))); !res.Kept || a.Patches["app.txt"] == nil {
+			t.Errorf("after git %v: %+v", do, res)
+		}
+	}
+	commit(t, late, "mine.txt", "mine\n")
+	run(t, late, "git", "push", "-q", "origin", "main:mine")
+	if res, a := newDevice(t, st, v, late).save(said("u1 one", "w1 pushed")); res.Kept || len(a.Patches) != 0 {
+		t.Errorf("after a commit: %+v", res)
+	}
+}
+
+// A device that only goes on with the conversation keeps the working copy of
+// another, which can still replace it by its own.
+func TestSaveAfterAnotherDevice(t *testing.T) {
+	v, st := testVault(t)
+	clone := repo(t)
+	src := clone()
+	edit := func(text string) { t.Helper(); os.WriteFile(filepath.Join(src, "app.txt"), []byte(text), 0o644) }
+	edit("v2\n")
+	first, second := newDevice(t, st, v, src), newDevice(t, st, v, clone())
+	first.save(said("u1 one"))
+	other := func(more string) {
+		t.Helper()
+		if res, a := second.save(said("u1 one") + more); !res.Kept || !res.Last.Kept || res.Last.Work != "" || a.Patches["app.txt"] == nil {
+			t.Errorf("the other device: %+v", res)
+		}
+	}
+	other("")
+	edit("v1\n") // as committed
+	if res, a := first.save(said("u1 one", "u2 undone")); res.Kept || len(a.Patches) != 0 {
+		t.Errorf("after undoing the change: %+v", res)
+	}
+	edit("v3\n")
+	first.save(said("u1 one", "u2 undone"))
+	other(said("u2 undone"))
+	first.o.SkipWorktree = true // as sync does
+	if res, _ := first.save(said("u1 one", "u2 undone", "u3 on")); !res.Kept || res.Last.Work == "" || res.Last.Kept {
+		t.Errorf("sync: %+v", res)
+	}
+	other(said("u2 undone", "u3 on"))
+	first.o.SkipWorktree = false
+	run(t, src, "git", "commit", "-q", "-a", "-m", "v3")
+	run(t, src, "git", "push", "-q", "origin", "main")
+	if res, a := first.save(said("u1 one", "u2 undone", "u3 on")); res.Kept || len(a.Patches) != 0 || a.Manifest.Base != run(t, src, "git", "rev-parse", "HEAD") {
+		t.Errorf("after pushing it: %+v", res)
+	}
+}
+
 // Tool outputs stay in the save while there is room, the smallest first, as
 // when they are read here.
 func TestSaveKeepsFiles(t *testing.T) {
@@ -234,14 +306,14 @@ func TestSaveKeepsFiles(t *testing.T) {
 	}
 	files := func(a *archive.Archive) string { return strings.Join(sortedKeys(a.Files), " ") }
 	res, a := first.save(said("u1 one"))
-	if files(a) != "tool-results/b tool-results/c" || res.Skipped != 2 {
-		t.Errorf("first save has %s, and left out %d", files(a), res.Skipped)
+	if files(a) != "tool-results/b tool-results/c" || len(res.Skipped) != 2 {
+		t.Errorf("first save has %s, and left out %v", files(a), res.Skipped)
 	}
 	second.write("s/tool-results/e", strings.Repeat("e", 55))
 	for i, skipped := range []int{1, 0} { // what was left out is gone
 		res, a = second.save(said("u1 one"))
-		if files(a) != "tool-results/c tool-results/e" || res.Skipped != skipped || !res.Last.Kept {
-			t.Errorf("save %d elsewhere has %s, and left out %d", i, files(a), res.Skipped)
+		if files(a) != "tool-results/c tool-results/e" || len(res.Skipped) != skipped || !res.Last.Kept {
+			t.Errorf("save %d elsewhere has %s, and left out %v", i, files(a), res.Skipped)
 		}
 	}
 }
@@ -322,6 +394,24 @@ func TestSaveReadsLastSaveOnlyIfNeeded(t *testing.T) {
 		t.Errorf("after losing its beginning:\n%s", a.Transcript)
 	}
 
+	// Claude Code deletes tool outputs after 30 days, even of a session in use.
+	old := newDevice(t, st, v, "")
+	old.o.SessionID = "old"
+	old.write("s/tool-results/one.txt", "one")
+	old.write("s/tool-results/two.txt", "two")
+	old.write("memory/a.md", "a\n")
+	old.write("memory/b.md", "b\n")
+	step("a session with tool outputs", old, said("u1 one"), 0)
+	old.write("s/tool-results/three.txt", "three")
+	step("with one more", old, said("u1 one", "u2 two"), 0)
+	os.Remove(filepath.Join(old.home, "s", "tool-results", "one.txt"))
+	os.Remove(filepath.Join(old.home, "memory", "a.md"))
+	for i, more := range []string{"", said("u3 three")} {
+		if a := step("after the clean-up", old, said("u1 one", "u2 two")+more, 1); len(a.Files) != 3 || len(a.Memory) != 1 {
+			t.Errorf("save %d after the clean-up has %v and %v", i, sortedKeys(a.Files), sortedKeys(a.Memory))
+		}
+	}
+
 	bare := newDevice(t, st, v, "")
 	bare.o.SessionID = "t"
 	step("a session with no working copy", bare, said("u1 one"), 0)
@@ -338,7 +428,7 @@ func TestSaveKeepsWorktreeWhenCaptureFails(t *testing.T) {
 	d.o.Dir = t.TempDir() // no repository
 	for i, more := range []string{"", said("u2 two"), said("u2 two", "u3 three")} {
 		res, a := d.save(said("u1 one") + more)
-		if !res.Kept || res.Last.Away || res.Last.Kept || res.Worktree == "" || a.Patches["app.txt"] == nil || res.Entry.Repo == "" {
+		if !res.Kept || res.Last.Work == "" || res.Last.Kept || res.Worktree == "" || a.Patches["app.txt"] == nil || res.Entry.Repo == "" {
 			t.Errorf("save %d: %+v", i, res)
 		}
 	}
@@ -368,6 +458,16 @@ func TestSaveOverDamage(t *testing.T) {
 	st.Put(ctx, v.EntryName("s"), []byte("damaged"))
 	if _, a := d.save(said("u2 two", "u3 three")); string(a.Transcript) != said("u1 one", "u2 two", "u3 three") {
 		t.Errorf("with a damaged entry: %s", a.Transcript)
+	}
+
+	// One that is whole, but that this version can't read, is.
+	block, _ := aes.NewCipher(res.Token.Key())
+	gcm, _ := cipher.NewGCM(block)
+	nonce := make([]byte, gcm.NonceSize())
+	st.Put(ctx, object, gcm.Seal(nonce, nonce, []byte("of a later version"), nil))
+	d.o.Last = nil
+	if _, err := Save(ctx, d.o); !errors.Is(err, archive.ErrUnreadable) {
+		t.Errorf("over an archive of a later version: %v", err)
 	}
 }
 

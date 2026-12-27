@@ -27,6 +27,23 @@ func ProjectDir(home, cwd string) string {
 	return filepath.Join(home, ".claude", "projects", string(enc))
 }
 
+// Folder returns the folder that the session with the transcript at path
+// belongs to, or "" if the transcript doesn't say: the one its project
+// directory is named after. Its messages can have others, since Claude
+// changes folders as it works.
+func Folder(path string, data []byte) string {
+	project := filepath.Base(filepath.Dir(path))
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc.Buffer(make([]byte, 0, 1<<20), 64<<20)
+	for sc.Scan() {
+		var r record
+		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Cwd != "" && filepath.Base(ProjectDir("", r.Cwd)) == project {
+			return r.Cwd
+		}
+	}
+	return ""
+}
+
 // boundTypes are metadata records that bind a session to something live:
 // its Remote Control bridge, its worktree, the folder it moved to, its
 // dev-mods folder, the artifacts whose comments it watches. Claude Code
@@ -46,6 +63,13 @@ var boundTypes = map[string]bool{
 // as the original's Remote Control link.
 var boundSubtypes = map[string]bool{
 	"bridge_status": true,
+}
+
+// boundAttachments are attachments that hold state of the original: the
+// system prompt it was sent, which names the folder of its project memory.
+// Claude Code writes a new one for a session without it.
+var boundAttachments = map[string]bool{
+	"prompt_snapshot": true,
 }
 
 // Native is a copy of a session to write as a new Claude Code session.
@@ -204,11 +228,14 @@ func (n Native) rewrite(data []byte, repoint func([]byte) []byte) ([]byte, error
 		if json.Unmarshal(repoint(line), &r) != nil {
 			continue // as in Parse
 		}
-		var kind struct{ Type, Subtype, UUID string }
+		var kind struct {
+			Type, Subtype, UUID string
+			Attachment          struct{ Type string }
+		}
 		json.Unmarshal(line, &kind)
 		relink(r, "parentUuid")
 		relink(r, "logicalParentUuid")
-		if boundTypes[kind.Type] || kind.Type == "system" && boundSubtypes[kind.Subtype] {
+		if boundTypes[kind.Type] || kind.Type == "system" && boundSubtypes[kind.Subtype] || kind.Type == "attachment" && boundAttachments[kind.Attachment.Type] {
 			if kind.UUID != "" {
 				p := r["parentUuid"]
 				if p == nil {

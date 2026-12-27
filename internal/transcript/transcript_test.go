@@ -144,6 +144,16 @@ func TestProjectDir(t *testing.T) {
 	}
 }
 
+func TestFolder(t *testing.T) {
+	in := "not JSON\n" + `{"type":"summary"}` + "\n" + `{"type":"user","cwd":"/elsewhere"}` + "\n" +
+		`{"type":"user","cwd":"/home/u/my.app"}` + "\n" + `{"type":"user","cwd":"/home/u/my-app"}` + "\n"
+	for dir, want := range map[string]string{"-home-u-my-app": "/home/u/my.app", "-elsewhere": "/elsewhere", "-moved-away": ""} {
+		if got := Folder(filepath.Join("/h/.claude/projects", dir, "s.jsonl"), []byte(in)); got != want {
+			t.Errorf("in %s: %q, want %q", dir, got, want)
+		}
+	}
+}
+
 func TestWriteNative(t *testing.T) {
 	home := t.TempDir()
 	in := `{"type":"user","sessionId":"old","cwd":"/src","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"hi"}}
@@ -332,7 +342,9 @@ func TestWriteNativeDropsBindings(t *testing.T) {
 	in := `{"type":"user","sessionId":"old","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"hi"}}
 {"type":"system","subtype":"bridge_status","sessionId":"old","uuid":"b1","parentUuid":"u1","url":"https://claude.ai/code/session_X"}
 {"type":"system","subtype":"bridge_status","sessionId":"old","uuid":"b2","parentUuid":"b1","url":"https://claude.ai/code/session_X"}
-{"type":"assistant","sessionId":"old","uuid":"a1","parentUuid":"b2","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}
+{"type":"attachment","sessionId":"old","uuid":"p1","parentUuid":"b2","attachment":{"type":"prompt_snapshot","prompt":"memory at /orig/memory"}}
+{"type":"attachment","sessionId":"old","uuid":"p2","parentUuid":"p1","attachment":{"type":"file","path":"/orig/file"}}
+{"type":"assistant","sessionId":"old","uuid":"a1","parentUuid":"p1","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}
 {"type":"system","subtype":"compact_boundary","sessionId":"old","uuid":"c1","parentUuid":null,"logicalParentUuid":"b2"}
 {"type":"bridge-session","sessionId":"old","bridgeSessionId":"cse_X","lastSequenceNum":14500}
 {"type":"worktree-state","sessionId":"old","worktreeSession":{"worktreePath":"/orig/wt"}}
@@ -348,18 +360,21 @@ func TestWriteNativeDropsBindings(t *testing.T) {
 	}
 	data, _ := os.ReadFile(path)
 	out := string(data)
-	for _, gone := range []string{"cse_X", "session_X", "bridge-session", "worktree-state", "relocated", "dev-mods", "artifact-", `"b1"`, `"b2"`} {
+	for _, gone := range []string{"cse_X", "session_X", "bridge-session", "worktree-state", "relocated", "dev-mods", "artifact-", "prompt_snapshot", `"b1"`, `"b2"`, `"p1"`} {
 		if strings.Contains(out, gone) {
 			t.Errorf("%s survived:\n%s", gone, out)
 		}
 	}
-	for _, keep := range []string{`"parentUuid":"u1"`, `"logicalParentUuid":"u1"`, `"customTitle":"kept"`, `"text":"hello"`} {
+	for _, keep := range []string{`"parentUuid":"u1"`, `"logicalParentUuid":"u1"`, `"customTitle":"kept"`, `"text":"hello"`, `"path":"/orig/file"`} {
 		if !strings.Contains(out, keep) {
 			t.Errorf("missing %s:\n%s", keep, out)
 		}
 	}
-	if n := strings.Count(out, "\n"); n != 4 {
-		t.Errorf("wrote %d records, want 4:\n%s", n, out)
+	if n := strings.Count(out, `"parentUuid":"u1"`); n != 2 {
+		t.Errorf("%d messages follow u1, want 2:\n%s", n, out)
+	}
+	if n := strings.Count(out, "\n"); n != 5 {
+		t.Errorf("wrote %d records, want 5:\n%s", n, out)
 	}
 }
 

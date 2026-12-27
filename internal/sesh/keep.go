@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,20 +24,30 @@ import (
 // LastSave is what a device notes of a save it made, for its next save of the
 // session.
 type LastSave struct {
-	SavedAt time.Time `json:"saved_at"`       // as in the catalog
-	Size    int       `json:"size"`           // of the transcript here
-	Sum     string    `json:"sum"`            // its SHA-256
-	Kept    bool      `json:"kept,omitempty"` // the save has more than there is here
-
-	Worktree bool   `json:"worktree,omitempty"` // the save has a working copy,
-	Away     bool   `json:"away,omitempty"`     // which another device saved
-	Base     string `json:"base,omitempty"`     // commit of the working copy here, when last looked at
+	SavedAt   time.Time `json:"saved_at"`             // as in the catalog
+	Size      int       `json:"size"`                 // of the transcript here
+	Sum       string    `json:"sum"`                  // its SHA-256
+	Files     []string  `json:"files,omitempty"`      // the session and memory files here, by their names in the archive
+	MemoryDir string    `json:"memory_dir,omitempty"` // where the memory files are
+	Work      string    `json:"work,omitempty"`       // hash of the save's working copy, if it is from here
+	Kept      bool      `json:"kept,omitempty"`       // the save has more than there is here
 }
 
 // covers reports whether everything in the save l notes is here too, where
-// the transcript now is data. Claude Code only ever adds to a transcript.
-func (l *LastSave) covers(data []byte) bool {
-	return !l.Kept && l.Size <= len(data) && l.Sum == sum(data[:l.Size])
+// the session is now as in a, with its memory files from memoryDir. Claude
+// Code only ever adds to a transcript, but its clean-up deletes old tool
+// outputs, even of a session in use. A memory file that is gone was deleted
+// on purpose.
+func (l *LastSave) covers(a *archive.Archive, memoryDir string) bool {
+	for _, name := range l.Files {
+		if p, ok := strings.CutPrefix(name, archive.FileName("")); ok {
+			if _, ok := a.Files[p]; !ok {
+				return false
+			}
+		}
+	}
+	return !l.Kept && l.Size <= len(a.Transcript) && l.Sum == sum(a.Transcript[:l.Size]) &&
+		(l.MemoryDir == "" || l.MemoryDir == memoryDir)
 }
 
 func sum(data []byte) string {
@@ -44,10 +55,20 @@ func sum(data []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
+// work returns a hash of the working copy in a.
+func work(a *archive.Archive) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%q %q", a.Manifest.Base, a.Manifest.Deleted)
+	for _, p := range sortedKeys(a.Patches) {
+		fmt.Fprintf(&b, " %q %s", p, sum(a.Patches[p]))
+	}
+	return sum([]byte(b.String()))
+}
+
 // replaced returns the session's last save, which the new one replaces, if it
-// may hold anything that isn't here, where the transcript is data. mine
-// reports whether this device made it.
-func replaced(ctx context.Context, o SaveOptions, tok token.Token, data []byte) (last *archive.Archive, mine bool, err error) {
+// may hold anything that isn't here, where the session is as in a, with its
+// memory files from memoryDir. mine reports whether this device made it.
+func replaced(ctx context.Context, o SaveOptions, tok token.Token, a *archive.Archive, memoryDir string) (last *archive.Archive, mine bool, err error) {
 	mine = o.Last != nil
 	if o.Vault != nil {
 		e, err := o.Vault.Get(ctx, o.Store, o.SessionID)
@@ -62,7 +83,7 @@ func replaced(ctx context.Context, o SaveOptions, tok token.Token, data []byte) 
 			mine = mine && e.SavedAt.Equal(o.Last.SavedAt)
 		}
 	}
-	if mine && o.Last.covers(data) {
+	if mine && o.Last.covers(a, memoryDir) {
 		return nil, true, nil
 	}
 	last, err = lastSave(ctx, o.Store, tok)
@@ -85,46 +106,41 @@ func lastSave(ctx context.Context, st store.Store, tok token.Token) (*archive.Ar
 // takeWorktree gives a the working copy in o.Dir, or kept that of the last
 // save, if there is none to take here. That is also so in a fresh clone,
 // where a cloud session goes on in a new container: what another device
-// hadn't committed stays, until there are changes here, or a commit.
-func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Archive, mine bool, res *SaveResult) error {
-	note := &res.Last
-	if mine {
-		note.Base = o.Last.Base
-	}
-	away := !mine || o.Last.Away
-	var c *worktree.Capture
-	var err error
+// hadn't committed stays, until there are changes here, or a commit. A pull
+// or a checkout is neither. It reports whether the working copy that the new
+// save gets is from here.
+func takeWorktree(ctx context.Context, o SaveOptions, a, kept, last *archive.Archive, res *SaveResult) (ours bool, err error) {
+	// Another device may have saved the session since, and kept ours.
+	ours = last == nil || o.Last != nil && o.Last.Work == work(last)
 	if o.SkipWorktree {
 		res.Worktree = "no folder given"
-	} else if c, err = worktree.Take(o.Dir); err != nil {
+	} else if c, err := worktree.Take(o.Dir); err != nil {
 		res.Worktree = err.Error()
+	} else if !ours && len(last.Patches)+len(last.Manifest.Deleted) > 0 && len(c.Patches)+len(c.Deleted) == 0 &&
+		!worktree.CommittedHere(c.Root, c.Base, last.Manifest.SavedAt) {
+		res.Worktree = "no uncommitted changes here"
 	} else {
-		moved := note.Base != "" && note.Base != c.Base
-		note.Base = c.Base
-		if away && !moved && len(c.Patches)+len(c.Deleted) == 0 &&
-			last != nil && len(last.Patches)+len(last.Manifest.Deleted) > 0 {
-			res.Worktree = "no uncommitted changes here"
-		}
+		a.Patches, res.Pushed = c.Patches, c.Pushed
+		setWorktree(&a.Manifest, archive.Manifest{Repo: c.Repo, Branch: c.Branch, Base: c.Base, Deleted: c.Deleted, LeftOut: c.LeftOut})
+		return true, nil
 	}
-	if res.Worktree == "" {
-		a.Patches = c.Patches
-		a.Manifest.Repo, a.Manifest.Branch, a.Manifest.Base, a.Manifest.Deleted = c.Repo, c.Branch, c.Base, c.Deleted
-		res.Pushed, note.Worktree = c.Pushed, true
-		return nil
-	}
-	if last == nil && mine && o.Last.Worktree {
+	if last == nil && o.Last != nil && o.Last.Work != "" {
 		if last, err = lastSave(ctx, o.Store, res.Token); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if last == nil || last.Manifest.Base == "" {
-		return nil
+		return false, nil
 	}
-	m := last.Manifest
-	kept.Patches, kept.Manifest.Redacted = last.Patches, m.Redacted
-	kept.Manifest.Repo, kept.Manifest.Branch, kept.Manifest.Base, kept.Manifest.Deleted = m.Repo, m.Branch, m.Base, m.Deleted
-	res.Kept, note.Worktree, note.Away, note.Kept = true, true, away, away
-	return nil
+	kept.Patches, kept.Manifest.Redacted = last.Patches, last.Manifest.Redacted
+	setWorktree(&kept.Manifest, last.Manifest)
+	res.Kept = true
+	return ours, nil
+}
+
+// setWorktree gives m the working copy that from describes.
+func setWorktree(m *archive.Manifest, from archive.Manifest) {
+	m.Repo, m.Branch, m.Base, m.Deleted, m.LeftOut = from.Repo, from.Branch, from.Base, from.Deleted, from.LeftOut
 }
 
 // merge adds to a what only kept, from the session's last save, has, and
@@ -162,7 +178,9 @@ func merge(a, kept *archive.Archive, res *SaveResult) {
 				continue
 			}
 			if len(saved[p]) > limit {
-				res.Skipped++
+				if !slices.Contains(res.Skipped, name(p)) {
+					res.Skipped = append(res.Skipped, name(p))
+				}
 				continue
 			}
 			files[p], res.Last.Kept = saved[p], true
@@ -172,9 +190,9 @@ func merge(a, kept *archive.Archive, res *SaveResult) {
 	}
 	add(a.Files, kept.Files, archive.FileName, maxSessionFiles)
 	add(a.Memory, kept.Memory, archive.MemoryName, maxMemory)
-	if m := kept.Manifest; m.Base != "" {
+	if kept.Manifest.Base != "" {
 		a.Patches = kept.Patches
-		a.Manifest.Repo, a.Manifest.Branch, a.Manifest.Base, a.Manifest.Deleted = m.Repo, m.Branch, m.Base, m.Deleted
+		setWorktree(&a.Manifest, kept.Manifest)
 		for p := range a.Patches {
 			count(archive.PatchName(p))
 		}

@@ -129,8 +129,8 @@ func (l *Library) pull(ctx context.Context, st store.Store, dir string, entries 
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if errors.Is(err, store.ErrNotFound) || errors.Is(err, archive.ErrDamaged) {
-				l.Skipped++ // deleted, or cut short by a crash; the others are still there
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, archive.ErrDamaged) || errors.Is(err, archive.ErrUnreadable) {
+				l.Skipped++ // deleted, cut short by a crash, or from a newer sesh; the others are still there
 				return
 			}
 			if err != nil {

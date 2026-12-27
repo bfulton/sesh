@@ -239,6 +239,31 @@ func TestPatchRedactsAddedLines(t *testing.T) {
 	}
 }
 
+// Text in another encoding than UTF-8 is scanned too, and keeps its bytes.
+func TestLatin1(t *testing.T) {
+	secret := newFakes().github()
+	p := newPass(t, nil, time.Time{})
+	for what, c := range map[string]struct {
+		redact func(string, []byte) ([]byte, error)
+		in     string
+	}{
+		"text":  {p.Text, "caf\xe9 \xff\nTOKEN=" + secret + "\nna\xefve\n"},
+		"patch": {p.Patch, "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,3 @@\n-caf\xe9\n+caf\xe9 \xff\n+TOKEN=" + secret + "\n+na\xefve\n"},
+	} {
+		out, err := c.redact("x", []byte(c.in))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := strings.Replace(c.in, secret, "[REDACTED:github-pat]", 1); string(out) != want {
+			t.Errorf("%s: %q, want %q", what, out, want)
+		}
+	}
+	bin := "a\x00b " + secret
+	if out, _ := p.Text("x", []byte(bin)); string(out) != bin {
+		t.Errorf("a binary file changed to %q", out)
+	}
+}
+
 func TestCacheSkipsCleanContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "scan")
 	gh := newFakes().github()
