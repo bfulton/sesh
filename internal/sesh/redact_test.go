@@ -114,7 +114,7 @@ func TestSaveRedactsSecrets(t *testing.T) {
 
 	// KeepSecrets saves them as they are.
 	kept, err := Save(ctx, SaveOptions{Store: st, SessionID: "sess-r", TranscriptPath: tpath, Dir: src,
-		TokenDir: filepath.Join(tmp, "tokens"), KeepSecrets: true})
+		TokenDir: filepath.Join(tmp, "tokens"), KeepSecrets: true, Last: &saved.Last})
 	if err != nil {
 		t.Fatal(err)
 	}

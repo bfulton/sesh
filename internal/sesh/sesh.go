@@ -35,6 +35,10 @@ type SaveOptions struct {
 	Dir            string // working directory; its git repo, if any, is captured
 	SkipWorktree   bool   // save the conversation only, keeping the last save's working copy, e.g. for a session that isn't live
 
+	// Last is what this device noted of the save it last made of the session
+	// (SaveResult.Last), or nil if it made none.
+	Last *LastSave
+
 	// With a vault, the share token derives from the vault key and the
 	// session is added to the vault's catalog. Without one, a random token
 	// is kept in TokenDir between saves.
@@ -59,14 +63,21 @@ type SaveResult struct {
 	Manifest archive.Manifest
 	Turns    int    // user and assistant messages in the transcript
 	Worktree string // why the working copy was not captured, if it wasn't
+	Kept     bool   // whether the last save's working copy stays instead
 	Pushed   bool   // whether the base commit is on a remote
 	Skipped  int    // session files left out to keep the save under maxSessionFiles
 	Redacted int    // placeholders that replaced secrets
 	Entry    *vault.Entry
+	Last     LastSave
 }
 
 // Save captures and uploads a session. A session keeps one token across
-// saves, so its token always restores the latest save.
+// saves, so its token always restores the latest save, which replaces the
+// one before. What only that one has stays in the new one: in a new
+// container, Claude Code rebuilds a cloud session's transcript from its last
+// compaction on, without its large tool outputs or uncommitted work, and a
+// copy on another device, or from a backup, can be behind and go on from
+// there.
 func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	data, err := os.ReadFile(o.TranscriptPath)
 	if err != nil {
@@ -75,10 +86,7 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	if _, err := transcript.Parse(data); err != nil {
 		return nil, err
 	}
-	meta := transcript.ReadMeta(data)
-	if meta.Records == 0 {
-		// A crash or a full disk can empty a transcript. The session's last
-		// save, which this one would replace, is all there is of it then.
+	if transcript.ReadMeta(data).Records == 0 {
 		return nil, errors.New("the transcript has nothing to save: no line of it can be read")
 	}
 	var tok token.Token
@@ -93,15 +101,21 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	if o.Now.IsZero() {
 		o.Now = time.Now()
 	}
+	last, mine, err := replaced(ctx, o, tok, data)
+	if err != nil {
+		return nil, err
+	}
 	a := &archive.Archive{
 		Manifest: archive.Manifest{
 			Source:  "claude-code",
 			Session: o.SessionID,
 			SavedAt: o.Now.UTC(),
+
+			Redacted: map[string]int{},
 		},
 		Transcript: data,
 	}
-	res := &SaveResult{Token: tok, Turns: meta.Messages}
+	res := &SaveResult{Token: tok, Last: LastSave{SavedAt: a.Manifest.SavedAt, Size: len(data), Sum: sum(data)}}
 	if a.Memory, err = readMemory(filepath.Join(filepath.Dir(o.TranscriptPath), "memory")); err != nil {
 		return nil, fmt.Errorf("reading memory folder: %w", err)
 	}
@@ -109,30 +123,23 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	if a.Files, res.Skipped, err = readSessionFiles(side); err != nil {
 		return nil, fmt.Errorf("reading session folder: %w", err)
 	}
+	kept := &archive.Archive{} // what may stay of the last save
+	if last != nil {
+		kept.Transcript, kept.Files, kept.Memory = last.Transcript, last.Files, last.Memory
+		kept.Manifest.Redacted = last.Manifest.Redacted
+	}
+	if err := takeWorktree(ctx, o, a, kept, last, mine, res); err != nil {
+		return nil, err
+	}
+	if !o.KeepSecrets {
+		if err := redactArchives(ctx, o, a, kept); err != nil {
+			return nil, err
+		}
+	}
+	merge(a, kept, res)
 	if len(a.Files) > 0 {
 		if a.Manifest.SessionDir, err = filepath.Abs(side); err != nil {
 			return nil, err
-		}
-	}
-	if o.SkipWorktree {
-		if err := keepWorktree(ctx, a, o.Store, tok); err != nil {
-			return nil, err
-		}
-		res.Worktree = "not captured for this save"
-	} else if c, err := worktree.Take(o.Dir); err != nil {
-		res.Worktree = err.Error()
-	} else {
-		a.Manifest.Repo, a.Manifest.Branch, a.Manifest.Base = c.Repo, c.Branch, c.Base
-		a.Manifest.Deleted = c.Deleted
-		a.Patches = c.Patches
-		res.Pushed = c.Pushed
-	}
-	if !o.KeepSecrets {
-		if err := redactArchive(ctx, a, o); err != nil {
-			return nil, err
-		}
-		for _, n := range a.Manifest.Redacted {
-			res.Redacted += n
 		}
 	}
 	blob, err := archive.Seal(a, tok.Key())
@@ -142,12 +149,8 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 	if err := o.Store.Put(ctx, vault.ArchiveName(tok), blob); err != nil {
 		return nil, fmt.Errorf("uploading: %w", err)
 	}
-	res.Manifest = a.Manifest
-	for p := range a.Patches {
-		res.Manifest.Patches = append(res.Manifest.Patches, p)
-	}
+	e := CatalogEntry(a, tok, o.Host)
 	if o.Vault != nil {
-		e := CatalogEntry(a, tok, o.Host)
 		// The catalog is written after the archive, so an entry never points
 		// at an archive that isn't there.
 		if err := o.Vault.Put(ctx, o.Store, e); err != nil {
@@ -155,33 +158,20 @@ func Save(ctx context.Context, o SaveOptions) (*SaveResult, error) {
 		}
 		res.Entry = &e
 	}
+	res.Turns = e.Messages
+	res.Manifest = a.Manifest
+	for p := range a.Patches {
+		res.Manifest.Patches = append(res.Manifest.Patches, p)
+	}
+	for _, n := range a.Manifest.Redacted {
+		res.Redacted += n
+	}
 	return res, nil
 }
 
-// keepWorktree gives a the working copy of the session's last save, if it
-// has one: a is saved in its place.
-func keepWorktree(ctx context.Context, a *archive.Archive, st store.Store, tok token.Token) error {
-	last, err := Fetch(ctx, st, tok)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("reading the session's last save, to keep its working copy: %w", err)
-	}
-	m := last.Manifest
-	a.Manifest.Repo, a.Manifest.Branch, a.Manifest.Base, a.Manifest.Deleted = m.Repo, m.Branch, m.Base, m.Deleted
-	a.Patches = last.Patches
-	a.Manifest.Redacted = map[string]int{}
-	for path := range a.Patches {
-		if n := m.Redacted[archive.PatchName(path)]; n > 0 {
-			a.Manifest.Redacted[archive.PatchName(path)] = n
-		}
-	}
-	return nil
-}
-
-// redactArchive replaces the secrets in everything a save carries.
-func redactArchive(ctx context.Context, a *archive.Archive, o SaveOptions) error {
+// redactArchives replaces the secrets in everything the archives carry, and
+// adds the placeholders to their counts.
+func redactArchives(ctx context.Context, o SaveOptions, archives ...*archive.Archive) error {
 	r, err := redact.New()
 	if err != nil {
 		return err
@@ -195,6 +185,17 @@ func redactArchive(ctx context.Context, a *archive.Archive, o SaveOptions) error
 		deadline = time.Now().Add(o.ScanBudget)
 	}
 	p := redact.NewPass(ctx, r, cache, deadline)
+	for _, a := range archives {
+		if err := redactArchive(p, a); err != nil {
+			return err
+		}
+	}
+	return p.Finish()
+}
+
+func redactArchive(p *redact.Pass, a *archive.Archive) error {
+	p.Redacted = map[string]int{}
+	var err error
 	if a.Transcript, err = p.JSONL(archive.TranscriptName, a.Transcript); err != nil {
 		return err
 	}
@@ -218,16 +219,10 @@ func redactArchive(ctx context.Context, a *archive.Archive, o SaveOptions) error
 			return err
 		}
 	}
-	if err := p.Finish(); err != nil {
-		return err
+	for name, n := range a.Manifest.Redacted {
+		p.Redacted[name] += n
 	}
-	// Added to what a kept working copy had replaced before.
-	for name, n := range p.Redacted {
-		if a.Manifest.Redacted == nil {
-			a.Manifest.Redacted = map[string]int{}
-		}
-		a.Manifest.Redacted[name] += n
-	}
+	a.Manifest.Redacted = p.Redacted
 	return nil
 }
 
@@ -451,8 +446,9 @@ func readMemory(dir string) (map[string][]byte, error) {
 	return files, err
 }
 
-// maxSessionFiles caps the session files kept in one save.
-const maxSessionFiles = 64 << 20
+// maxSessionFiles caps the session files kept in one save, in bytes. Tests
+// lower it.
+var maxSessionFiles = 64 << 20
 
 // readSessionFiles reads the parts of a session's folder that belong to its
 // history (transcript.SideDirs), smallest first, leaving out files past
@@ -495,7 +491,7 @@ func readSessionFiles(dir string) (map[string][]byte, int, error) {
 	var total int64
 	skipped := 0
 	for _, f := range found {
-		if total+f.size > maxSessionFiles {
+		if total+f.size > int64(maxSessionFiles) {
 			skipped++
 			continue
 		}

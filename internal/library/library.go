@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -128,8 +129,8 @@ func (l *Library) pull(ctx context.Context, st store.Store, dir string, entries 
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if errors.Is(err, store.ErrNotFound) {
-				l.Skipped++ // someone deleted it; the others are still there
+			if errors.Is(err, store.ErrNotFound) || errors.Is(err, archive.ErrDamaged) {
+				l.Skipped++ // deleted, or cut short by a crash; the others are still there
 				return
 			}
 			if err != nil {
@@ -234,6 +235,11 @@ func replaceFile(path string, data []byte) error {
 	}
 	if err == nil {
 		err = os.Rename(tmp.Name(), path)
+		// Windows doesn't replace a file that another write or read has open.
+		for wait := time.Millisecond; err != nil && runtime.GOOS == "windows" && wait < time.Second; wait *= 2 {
+			time.Sleep(wait)
+			err = os.Rename(tmp.Name(), path)
+		}
 	}
 	if err != nil {
 		os.Remove(tmp.Name())

@@ -69,18 +69,18 @@ func TestLibraryPullAndSearch(t *testing.T) {
 	st := &store.Dir{Root: filepath.Join(tmp, "store")}
 	key, _ := token.New()
 	v := &vault.Vault{Key: key}
-	save := func(id, title, body string) {
+	save := func(id, title, body, more string) {
 		p := filepath.Join(tmp, id+".jsonl")
 		os.WriteFile(p, []byte(`{"type":"custom-title","customTitle":"`+title+`"}
 {"type":"user","message":{"role":"user","content":"`+body+`"}}
 {"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done."},{"type":"tool_use","id":"t","name":"Bash","input":{"command":"go test ./..."}}]}}
-`), 0o600)
+`+more), 0o600)
 		if _, err := sesh.Save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: p, SkipWorktree: true, Vault: v}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	save("s-one", "Token format", "Make the share token easy to select on a phone.")
-	save("s-two", "Deploy", "Deploy the blob server to Fly.")
+	save("s-one", "Token format", "Make the share token easy to select on a phone.", "")
+	save("s-two", "Deploy", "Deploy the blob server to Fly.", "")
 
 	cache := filepath.Join(tmp, "cache")
 	lib, err := Open(ctx, st, v, cache, true)
@@ -114,7 +114,7 @@ func TestLibraryPullAndSearch(t *testing.T) {
 
 	// A newer save is pulled; an unchanged one is not re-downloaded.
 	time.Sleep(10 * time.Millisecond)
-	save("s-two", "Deploy", "Deploy the blob server to Fly and Railway.")
+	save("s-two", "Deploy", "Deploy the blob server to Fly.", `{"type":"assistant","message":{"role":"assistant","content":"It runs on Railway too."}}`+"\n")
 	lib2, err := Open(ctx, st, v, cache, true)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +138,7 @@ func TestLibraryPullAndSearch(t *testing.T) {
 	if page, total := lib2.ListMessages("user", nil, 1, 1); total != 2 || len(page) != 1 || page[0].Session.Session != "s-one" {
 		t.Errorf("second page = %+v, total %d", page, total)
 	}
-	if all, total := lib2.ListMessages("", nil, 0, 100); total != 6 || len(all) != 6 || all[2].Kind != "tool_call" {
+	if all, total := lib2.ListMessages("", nil, 0, 100); total != 7 || len(all) != 7 || all[2].Kind != "tool_call" {
 		t.Errorf("every kind = %+v, total %d", all, total)
 	}
 	oneOnly := func(e vault.Entry) bool { return e.Session == "s-one" }
@@ -156,10 +156,11 @@ func TestRemember(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	st := &store.Dir{Root: filepath.Join(tmp, "store")}
+	var said string
 	save := func(body string) token.Token {
 		p := filepath.Join(tmp, "theirs.jsonl")
-		os.WriteFile(p, []byte(`{"type":"user","message":{"role":"user","content":"`+body+`"}}
-`), 0o600)
+		said += `{"type":"user","message":{"role":"user","content":"` + body + `"}}` + "\n"
+		os.WriteFile(p, []byte(said), 0o600)
 		res, err := sesh.Save(ctx, sesh.SaveOptions{Store: st, SessionID: "theirs", TranscriptPath: p, SkipWorktree: true, TokenDir: filepath.Join(tmp, "tokens")})
 		if err != nil {
 			t.Fatal(err)
@@ -199,7 +200,7 @@ func TestRemember(t *testing.T) {
 		t.Fatal(err)
 	}
 	lib, _ = Open(ctx, nil, mine, cache, false)
-	if len(lib.SearchMessages("base58", 5)) != 1 || len(lib.SearchMessages("crockford", 5)) != 0 {
+	if len(lib.SearchMessages("base58", 5)) != 1 {
 		t.Errorf("want the later save cached, not the older one")
 	}
 	// The cache's version changes when a session is written, and only then.
@@ -326,12 +327,17 @@ func TestPullWithoutAnArchive(t *testing.T) {
 		}
 		archive = filepath.Join(st.Root, filepath.FromSlash(vault.ArchiveName(saved.Token)))
 	}
-	if err := os.Remove(archive); err != nil {
-		t.Fatal(err)
-	}
-	lib, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true)
-	if err != nil || len(lib.Entries) != 1 || lib.Entries[0].Session != "kept" || lib.Skipped != 1 {
-		t.Fatalf("with an archive deleted: %v, %+v", err, lib)
+	for _, change := range []func() error{
+		func() error { return os.Truncate(archive, 0) },
+		func() error { return os.Remove(archive) },
+	} {
+		if err := change(); err != nil {
+			t.Fatal(err)
+		}
+		lib, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true)
+		if err != nil || len(lib.Entries) != 1 || lib.Entries[0].Session != "kept" || lib.Skipped != 1 {
+			t.Fatalf("with an archive cut short or deleted: %v, %+v", err, lib)
+		}
 	}
 	os.Mkdir(archive, 0o700) // can't be read, but is there
 	if _, err := Open(ctx, st, v, filepath.Join(tmp, "cache"), true); err == nil {

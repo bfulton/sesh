@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bfulton/sesh/internal/sesh"
 	"github.com/bfulton/sesh/internal/token"
 )
 
@@ -93,6 +94,31 @@ func TestSyncToAnotherStore(t *testing.T) {
 	sync("1")
 }
 
+// sesh save takes turns with the others too: a save it overtook would put
+// back what that one had read before.
+func TestSaveWaitsForItsTurn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no file locks")
+	}
+	_, write := syncHome(t)
+	p := write("aaaaaaaa-1", "Question")
+	_, unlock := lockSaves(t.Context())
+	done := make(chan error)
+	go func() {
+		_, _, err := runCmd(t, "save", "-transcript", p)
+		done <- err
+	}()
+	select {
+	case <-done:
+		t.Error("sesh save didn't wait for another save")
+	case <-time.After(300 * time.Millisecond):
+		unlock()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+}
+
 // sync and the plugin's hook take turns. sync leaves a session the hook
 // saved meanwhile alone.
 func TestSyncWaitsForHook(t *testing.T) {
@@ -101,7 +127,7 @@ func TestSyncWaitsForHook(t *testing.T) {
 	}
 	_, write := syncHome(t)
 	p := write("aaaaaaaa-1", "Question")
-	unlock := lockSaves()
+	_, unlock := lockSaves(t.Context())
 	done := make(chan int)
 	go func() {
 		n, err := syncOnce(context.Background(), true)
@@ -117,7 +143,7 @@ func TestSyncWaitsForHook(t *testing.T) {
 	case <-time.After(300 * time.Millisecond):
 	}
 	s, _ := stamp(p)
-	noteSave(s, nil)
+	noteSave(s, &sesh.SaveResult{}, nil)
 	unlock()
 	if n := <-done; n != 0 {
 		t.Errorf("sync saved %d sessions the hook had just saved", n)
@@ -212,5 +238,171 @@ func TestHookSavesHoweverTheTurnEnds(t *testing.T) {
 	}
 	if notes, _ := os.ReadFile(filepath.Join(repo, "notes2.md")); string(notes) != "notes\n" {
 		t.Errorf("restored notes: %q", notes)
+	}
+}
+
+// sesh save of a session it's told, such as to get the share token of an
+// earlier one, keeps the uncommitted work saved with it, wherever it runs;
+// -dir says to save a folder's.
+func TestSaveNamedSessionKeepsWorkingCopy(t *testing.T) {
+	home, write := syncHome(t)
+	t.Setenv("SESH_HOOK_DETACHED", "1") // save in this process, not a detached copy
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	repo := func(name, file string) string {
+		dir := filepath.Join(home, name)
+		os.MkdirAll(dir, 0o700)
+		for _, args := range [][]string{{"init", "-q"}, {"commit", "-q", "--allow-empty", "-m", name}} {
+			cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		os.WriteFile(filepath.Join(dir, file), []byte(name+"\n"), 0o600)
+		return dir
+	}
+	theirs, other := repo("theirs", "work.txt"), repo("other", "private.txt")
+	tp := write("aaaaaaaa-1", "Write the notes")
+	ev := fmt.Sprintf(`{"hook_event_name":"Stop","session_id":"aaaaaaaa-1","transcript_path":%q,"cwd":%q}`, tp, theirs)
+	if err := cmdHook(strings.NewReader(ev), &strings.Builder{}); err != nil {
+		t.Fatal(err)
+	}
+	saved := func(args ...string) string {
+		t.Helper()
+		out, _, err := runCmd(t, append([]string{"save"}, args...)...)
+		if err != nil {
+			t.Fatalf("save %v: %v", args, err)
+		}
+		tok, err := token.Parse(strings.TrimSpace(out))
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := openStore(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := sesh.Fetch(t.Context(), st, tok)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var files []string
+		for f := range a.Patches {
+			files = append(files, f)
+		}
+		return strings.Join(files, " ")
+	}
+	for _, dir := range []string{other, home} { // another project's folder, and one without a repository
+		t.Chdir(dir)
+		for _, args := range [][]string{{"-session", "aaaaaaaa-1"}, {"-transcript", tp}} {
+			if got := saved(args...); got != "work.txt" {
+				t.Errorf("save %v in %s: working copy %q, want the session's", args, dir, got)
+			}
+		}
+	}
+	if got := saved("-session", "aaaaaaaa-1", "-dir", other); got != "private.txt" {
+		t.Errorf("save -dir: working copy %q, want that folder's", got)
+	}
+	// Inside Claude Code, the current session is saved with the current folder.
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "aaaaaaaa-1")
+	t.Chdir(theirs)
+	os.WriteFile(filepath.Join(theirs, "more.txt"), nil, 0o600)
+	for _, args := range [][]string{nil, {"-session", "aaaaaaaa-1"}} {
+		if got := saved(args...); !strings.Contains(got, "work.txt") || !strings.Contains(got, "more.txt") {
+			t.Errorf("save %v of the current session: working copy %q, want this folder's", args, got)
+		}
+	}
+}
+
+// What is deleted on the device that made the last save leaves the next one:
+// only what another device saved is kept for it.
+func TestSyncAfterDeletingMemory(t *testing.T) {
+	_, write := syncHome(t)
+	note := filepath.Join(filepath.Dir(write("aaaaaaaa-1", "First")), "memory", "note.md")
+	os.MkdirAll(filepath.Dir(note), 0o700)
+	os.WriteFile(note, []byte("note\n"), 0o600)
+	for _, want := range []int{1, 0} {
+		if _, _, err := runCmd(t, "sync"); err != nil {
+			t.Fatal(err)
+		}
+		v, _ := loadVault()
+		st, err := openStore(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := sesh.Fetch(t.Context(), st, v.SessionToken("aaaaaaaa-1"))
+		if err != nil || len(a.Memory) != want {
+			t.Errorf("%d memory files saved, want %d: %v", len(a.Memory), want, err)
+		}
+		os.Remove(note)
+		f, _ := os.OpenFile(filepath.Join(filepath.Dir(filepath.Dir(note)), "aaaaaaaa-1.jsonl"), os.O_APPEND|os.O_WRONLY, 0o600)
+		f.WriteString(`{"type":"user","message":{"role":"user","content":"Next"}}` + "\n")
+		f.Close()
+	}
+}
+
+// A copy of a session that is behind, from a backup or on another computer,
+// adds to the session's save and takes nothing from it.
+func TestSyncOlderCopy(t *testing.T) {
+	home, _ := syncHome(t)
+	id := "aaaaaaaa-1"
+	turn := func(uuid, text string) string {
+		return fmt.Sprintf(`{"type":"user","uuid":%q,"message":{"role":"user","content":%q}}`+"\n", uuid, text)
+	}
+	saved := func() string {
+		t.Helper()
+		if out, _, err := runCmd(t, "sync"); err != nil || !strings.HasSuffix(out, "\nsesh: 1 sessions saved\n") {
+			t.Fatalf("sync: %q, %v", out, err)
+		}
+		if out, _, err := runCmd(t, "sync"); err != nil || out != "sesh: 0 sessions saved\n" {
+			t.Errorf("sync again: %q, %v", out, err)
+		}
+		v, _ := loadVault()
+		st, err := openStore(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := sesh.Fetch(t.Context(), st, v.SessionToken(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last := loadState()[id].Last; last == nil || !last.SavedAt.Equal(a.Manifest.SavedAt) {
+			t.Errorf("this device noted %+v of a save at %v", last, a.Manifest.SavedAt)
+		}
+		return string(a.Transcript)
+	}
+	on := func(device, transcript string) {
+		h := filepath.Join(home, device)
+		t.Setenv("HOME", h)
+		t.Setenv("SESH_HOME", filepath.Join(h, ".sesh"))
+		p := filepath.Join(h, ".claude", "projects", "-repo", id+".jsonl")
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		os.WriteFile(p, []byte(transcript), 0o600)
+	}
+	shared := turn("u1", "First") + turn("u2", "Second")
+	on("laptop", shared+turn("u3", "Third"))
+	saved()
+	on("desktop", shared)
+	if got := saved(); got != shared+turn("u3", "Third") {
+		t.Errorf("after syncing an older copy:\n%s", got)
+	}
+	// A save that fails loses nothing of what the last one noted.
+	on("desktop", shared+turn("u4", "Fourth"))
+	before := loadState()[id].Last
+	store := filepath.Join(home, "store")
+	os.Rename(store, store+"-away")
+	os.WriteFile(store, nil, 0o600)
+	if _, _, err := runCmd(t, "sync"); err == nil {
+		t.Error("sync without a store succeeded")
+	}
+	if s := loadState()[id]; s.Failed == "" || s.Last == nil || !reflect.DeepEqual(s.Last, before) {
+		t.Errorf("after a failed save: %+v, want the last save %+v", s, before)
+	}
+	os.Remove(store)
+	os.Rename(store+"-away", store)
+	if got, want := saved(), shared+turn("u3", "Third")+turn("u4", "Fourth"); got != want {
+		t.Errorf("after the older copy went on:\n%swant:\n%s", got, want)
+	}
+	on("laptop", shared+turn("u3", "Third")+turn("u5", "Fifth"))
+	if got, want := saved(), shared+turn("u3", "Third")+turn("u4", "Fourth")+turn("u5", "Fifth"); got != want {
+		t.Errorf("after the first copy went on:\n%swant:\n%s", got, want)
 	}
 }

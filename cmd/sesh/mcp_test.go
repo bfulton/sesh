@@ -265,3 +265,42 @@ func TestMCPStoreDown(t *testing.T) {
 		t.Errorf("with the store back: %v, %v", err, mcp.pullErr)
 	}
 }
+
+// A session restored from someone else's storage, which SESH_STORE names for
+// that command alone, joins the library of the vault's own storage: list,
+// show and the MCP server find it.
+func TestRestoreFromOtherStorageJoinsLibrary(t *testing.T) {
+	home := setupHome(t)
+	t.Setenv("HOME", home)
+	mustInit(t)
+	theirs := &store.Dir{Root: filepath.Join(home, "theirs")}
+	tp := filepath.Join(home, "s.jsonl")
+	write(t, tp, `{"type":"user","message":{"role":"user","content":"Someone else's walrus."}}`+"\n")
+	saved, err := sesh.Save(t.Context(), sesh.SaveOptions{Store: theirs, SessionID: "theirs-1", TranscriptPath: tp, SkipWorktree: true, TokenDir: filepath.Join(home, "their-tokens")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcp := &mcpServer{}
+	if lib, err := mcp.library(t.Context()); err != nil || len(lib.Entries) != 0 {
+		t.Fatalf("library before the restore: %v", err)
+	}
+	t.Setenv("SESH_STORE", store.FileURL(theirs.Root))
+	if _, _, err := runCmd(t, "restore", "-dir", t.TempDir(), saved.Token.String()); err != nil {
+		t.Fatal(err)
+	}
+	look := func(where string) {
+		t.Helper()
+		if out, _, err := runCmd(t, "list"); err != nil || !strings.Contains(out, "walrus") {
+			t.Errorf("list %s: %v\n%s", where, err, out)
+		}
+		if out, _, err := runCmd(t, "show", "theirs-1"); err != nil || !strings.Contains(out, "walrus") {
+			t.Errorf("show %s: %v\n%s", where, err, out)
+		}
+	}
+	look("with the other storage")
+	t.Setenv("SESH_STORE", "")
+	look("with the vault's own")
+	if lib, err := mcp.library(t.Context()); err != nil || len(lib.Find("theirs-1")) != 1 {
+		t.Errorf("the MCP server doesn't see the restored session: %v", err)
+	}
+}

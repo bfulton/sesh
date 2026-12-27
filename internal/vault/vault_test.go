@@ -78,8 +78,8 @@ func TestCatalog(t *testing.T) {
 	// An entry copied to another session's name doesn't decrypt there.
 	sealed, _ := st.Get(ctx, v.EntryName("aaa-1"))
 	st.Put(ctx, v.EntryName("bbb-2"), sealed)
-	if _, err := v.Get(ctx, st, "bbb-2"); !errors.Is(err, errDecrypt) {
-		t.Errorf("swapped entry: err = %v, want errDecrypt", err)
+	if _, err := v.Get(ctx, st, "bbb-2"); !errors.Is(err, ErrDecrypt) {
+		t.Errorf("swapped entry: err = %v, want ErrDecrypt", err)
 	}
 	if _, bad, _ := v.List(ctx, st); bad != 1 {
 		t.Errorf("List bad = %d, want 1", bad)

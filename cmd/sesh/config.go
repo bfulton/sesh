@@ -306,17 +306,24 @@ func openStoreOf(ctx context.Context, setting func(key string) string) (store.St
 
 func tokenDir() string { return filepath.Join(vaultDir(), "tokens") }
 
-func cacheDir() string { return filepath.Join(vaultDir(), "cache", storeID()) }
+func cacheDir() string { return cacheDirOf(setting) }
+
+// cacheDirOf is the cache of the store that settings describe.
+func cacheDirOf(setting func(key string) string) string {
+	return filepath.Join(vaultDir(), "cache", storeIDOf(setting))
+}
 
 // storeID names the vault's place in the current store. What this device
 // remembers of a store is kept by it, so that after a change of store or key
 // sync saves every session there, and lists show only what is there.
-func storeID() string {
+func storeID() string { return storeIDOf(setting) }
+
+func storeIDOf(setting func(key string) string) string {
 	id := ""
 	if v, _ := loadVault(); v != nil {
 		id = v.ID()
 	}
-	sum := sha256.Sum256([]byte(storeURL() + "\n" + setting("aws_endpoint_url_s3") + "\n" + id))
+	sum := sha256.Sum256([]byte(setting("store") + "\n" + setting("aws_endpoint_url_s3") + "\n" + id))
 	return hex.EncodeToString(sum[:8])
 }
 

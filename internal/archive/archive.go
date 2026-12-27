@@ -92,6 +92,10 @@ func Seal(a *Archive, key []byte) ([]byte, error) {
 	return gcm.Seal(nonce, nonce, plain, nil), nil
 }
 
+// ErrDamaged is Open's error for a blob that isn't a whole archive sealed
+// with the key.
+var ErrDamaged = errors.New("archive can't be opened")
+
 // Open decrypts and unpacks a blob produced by Seal.
 func Open(blob, key []byte) (*Archive, error) {
 	gcm, err := newGCM(key)
@@ -99,12 +103,12 @@ func Open(blob, key []byte) (*Archive, error) {
 		return nil, err
 	}
 	if len(blob) < gcm.NonceSize()+gcm.Overhead() {
-		return nil, errors.New("archive is too short")
+		return nil, fmt.Errorf("%w: it is too short", ErrDamaged)
 	}
 	n := gcm.NonceSize()
 	plain, err := gcm.Open(nil, blob[:n], blob[n:], nil)
 	if err != nil {
-		return nil, errors.New("archive can't be decrypted: wrong token or corrupted data")
+		return nil, fmt.Errorf("%w: wrong token or corrupted data", ErrDamaged)
 	}
 	return unpack(plain)
 }

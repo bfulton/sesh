@@ -211,11 +211,18 @@ func TestSaveWithVault(t *testing.T) {
 	}
 }
 
-// brokenGet is a store that can't be read for the moment.
-type brokenGet struct{ store.Store }
+// brokenGet is a store in which what has the prefix can't be read for the
+// moment.
+type brokenGet struct {
+	store.Store
+	prefix string
+}
 
-func (brokenGet) Get(context.Context, string) ([]byte, error) {
-	return nil, errors.New("connection reset")
+func (b brokenGet) Get(ctx context.Context, name string) ([]byte, error) {
+	if strings.HasPrefix(name, b.prefix) {
+		return nil, errors.New("connection reset")
+	}
+	return b.Store.Get(ctx, name)
 }
 
 // sync saves a session's conversation alone, in place of what the plugin's
@@ -252,11 +259,13 @@ func TestConversationSaveKeepsWorkingCopy(t *testing.T) {
 	// The session ends, which adds to its transcript, and the repo moves on.
 	os.WriteFile(tpath, []byte(transcriptJSONL+`{"type":"user","message":{"role":"user","content":"One last thing."}}`+"\n"), 0o600)
 	os.WriteFile(filepath.Join(src, "app.txt"), []byte("v3, of another session\n"), 0o644)
-	o.Dir, o.SkipWorktree = "", true
-	broken := o
-	broken.Store = brokenGet{st}
-	if _, err := Save(ctx, broken); err == nil {
-		t.Error("saved over a last save that couldn't be read")
+	o.Dir, o.SkipWorktree, o.Last = "", true, &saved.Last
+	for _, unread := range []string{"v1/c/", "v1/s/"} { // the catalog entry, the archive
+		broken := o
+		broken.Store = brokenGet{st, unread}
+		if _, err := Save(ctx, broken); err == nil || !strings.Contains(err.Error(), "connection reset") {
+			t.Errorf("save without reading %s of the last one: %v", unread, err)
+		}
 	}
 	after, err := Save(ctx, o)
 	if err != nil {

@@ -118,7 +118,8 @@ func (d *Dir) path(name string) (string, error) {
 	return filepath.Join(d.Root, filepath.FromSlash(name)), nil
 }
 
-// Put writes atomically: a reader sees the old object or the new one, never a partial one.
+// Put writes atomically: a reader sees the old object or the new one, never
+// a partial one, even after a crash.
 func (d *Dir) Put(_ context.Context, name string, data []byte) error {
 	p, err := d.path(name)
 	if err != nil {
@@ -132,11 +133,14 @@ func (d *Dir) Put(_ context.Context, name string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.Write(data); err != nil {
-		tmp.Close()
-		return err
+	_, err = tmp.Write(data)
+	if err == nil {
+		err = tmp.Sync()
 	}
-	if err := tmp.Close(); err != nil {
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), p)

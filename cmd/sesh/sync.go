@@ -27,6 +27,13 @@ type sessionState struct {
 	Size    int64  `json:"size"`
 	ModTime int64  `json:"mtime_ns"`
 	Failed  string `json:"failed,omitempty"` // when and why the save failed
+
+	Last *sesh.LastSave `json:"last,omitempty"` // the last save that succeeded
+}
+
+// saved reports whether s notes a save of the transcript as cur describes it.
+func (s sessionState) saved(cur sessionState) bool {
+	return s.Failed == "" && s.Path == cur.Path && s.Size == cur.Size && s.ModTime == cur.ModTime
 }
 
 func statePath() string { return filepath.Join(vaultDir(), "state", storeID()+".json") }
@@ -54,11 +61,14 @@ func transcriptID(path string) string { return strings.TrimSuffix(filepath.Base(
 // noteSave records how the save of a transcript went. s describes the
 // transcript as it was before the save read it, so that what was added to
 // it meanwhile counts as a change.
-func noteSave(s sessionState, saveErr error) {
+func noteSave(s sessionState, res *sesh.SaveResult, saveErr error) {
+	st := loadState()
 	if saveErr != nil {
 		s.Failed = now().UTC().Format(time.RFC3339) + "  " + saveErr.Error()
+		s.Last = st[transcriptID(s.Path)].Last
+	} else {
+		s.Last = &res.Last
 	}
-	st := loadState()
 	st[transcriptID(s.Path)] = s
 	data, err := json.MarshalIndent(st, "", " ")
 	if err == nil {
@@ -69,15 +79,17 @@ func noteSave(s sessionState, saveErr error) {
 	}
 }
 
-// lockSaves waits for the other saves of the plugin's hook and of sync on
-// this device, and returns the function that lets the next one run.
-func lockSaves() (unlock func()) {
+// lockSaves waits for the other saves on this device, so that none replaces
+// one it hasn't seen. It returns ctx for the save, limited to an hour since
+// the next one waits for it, and the function that lets that one run.
+func lockSaves(ctx context.Context) (context.Context, func()) {
 	os.MkdirAll(seshHome(), 0o700)
 	unlock, err := lockFile(filepath.Join(seshHome(), "save.lock"))
 	if err != nil {
-		return func() {}
+		unlock = func() {}
 	}
-	return unlock
+	ctx, cancel := context.WithTimeout(ctx, time.Hour)
+	return ctx, func() { cancel(); unlock() }
 }
 
 // localTranscripts lists every Claude Code session transcript on this
@@ -146,7 +158,7 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 	var failures []string
 	for _, p := range paths {
 		id := transcriptID(p)
-		if cur, ok := stamp(p); !ok || cur.Size == 0 || cur == state[id] {
+		if cur, ok := stamp(p); !ok || cur.Size == 0 || state[id].saved(cur) {
 			continue
 		}
 		res, err := syncSession(ctx, st, v, p)
@@ -169,19 +181,15 @@ func syncOnce(ctx context.Context, quiet bool) (int, error) {
 }
 
 // syncSession saves the conversation of the session in path, unless the
-// plugin's hook saved it while this waited its turn. It holds the lock
-// because it writes back the working copy of the session's last save, which
-// a save of the hook in between would have replaced.
+// plugin's hook saved it while this waited its turn.
 func syncSession(ctx context.Context, st store.Store, v *vault.Vault, path string) (*sesh.SaveResult, error) {
-	defer lockSaves()()
+	ctx, unlock := lockSaves(ctx)
+	defer unlock()
 	id := transcriptID(path)
 	cur, ok := stamp(path)
-	if !ok || cur == loadState()[id] {
+	if !ok || loadState()[id].saved(cur) {
 		return nil, nil
 	}
-	// The hook's saves wait for this one, so it may not hang.
-	ctx, cancel := context.WithTimeout(ctx, time.Hour)
-	defer cancel()
 	return save(ctx, sesh.SaveOptions{Store: st, SessionID: id, TranscriptPath: path, SkipWorktree: true, Vault: v})
 }
 

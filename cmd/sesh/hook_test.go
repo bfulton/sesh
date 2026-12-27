@@ -120,6 +120,19 @@ func TestHookSkill(t *testing.T) {
 	if again := stop(t, "live"); again != "" {
 		t.Errorf("a later Stop handed Claude %q, want nothing", again)
 	}
+	// Restored into itself, as in a new container, a session gets no second
+	// copy of its history.
+	os.WriteFile(filepath.Join(home, "live.jsonl"), []byte(`{"type":"user","message":{"role":"user","content":"Going on."}}`+"\n"), 0o600)
+	if out := sesh("save"); !strings.Contains(out, "sesh saved 1 messages") {
+		t.Errorf("save: %q", out)
+	}
+	if out := sesh("restore going on"); !strings.Contains(out, "This is the session itself") || !strings.Contains(out, "working copy not restored: the save has no working copy.") {
+		t.Errorf("restore of the session itself: %q", out)
+	}
+	if full := stop(t, "live"); full != "" {
+		t.Errorf("Stop after it handed Claude %q, want nothing", full)
+	}
+	os.Remove(filepath.Join(home, "live.jsonl"))
 	if out := sesh("key"); !strings.Contains(out, "isn't one of them") || strings.Contains(out, key.String()) {
 		t.Errorf("key: %q, want a refusal", out)
 	}

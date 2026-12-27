@@ -292,14 +292,18 @@ func cmdSave(args []string) error {
 	fs := flag.NewFlagSet("save", flag.ExitOnError)
 	tpath := fs.String("transcript", "", "transcript file (default: this Claude Code session's)")
 	sid := fs.String("session", "", "session id (default: the transcript's, or this Claude Code session's)")
-	dir := fs.String("dir", ".", "working directory to capture")
+	dir := fs.String("dir", "", "working directory to capture (default: the current one, for the current session; one you name keeps the working copy of its last save)")
 	fs.Parse(args)
 	if err := noArgs(fs); err != nil {
 		return err
 	}
+	current := os.Getenv("CLAUDE_CODE_SESSION_ID")
+	if *dir == "" && *tpath == "" && (*sid == "" || *sid == current) {
+		*dir = "."
+	}
 	if *tpath == "" {
 		if *sid == "" {
-			*sid = os.Getenv("CLAUDE_CODE_SESSION_ID")
+			*sid = current
 		}
 		if *sid == "" {
 			return errors.New("no session: pass -transcript, or run inside Claude Code")
@@ -317,14 +321,17 @@ func cmdSave(args []string) error {
 }
 
 // saveSession saves a session, writing a summary to ew and its share token
-// to w. A scanBudget above zero limits the time spent scanning for secrets.
+// to w. Without a dir it keeps the working copy of the session's last save. A
+// scanBudget above zero limits the time spent scanning for secrets.
 func saveSession(w, ew io.Writer, sid, tpath, dir string, scanBudget time.Duration) error {
 	v, err := loadVault()
 	if err != nil {
 		return err
 	}
-	res, err := save(context.Background(), sesh.SaveOptions{
-		SessionID: sid, TranscriptPath: tpath, Dir: dir,
+	ctx, unlock := lockSaves(context.Background())
+	defer unlock()
+	res, err := save(ctx, sesh.SaveOptions{
+		SessionID: sid, TranscriptPath: tpath, Dir: dir, SkipWorktree: dir == "",
 		Vault: v, TokenDir: tokenDir(), ScanBudget: scanBudget,
 	})
 	if err != nil {
@@ -347,10 +354,11 @@ func save(ctx context.Context, o sesh.SaveOptions) (*sesh.SaveResult, error) {
 	}
 	if err == nil {
 		o.Host, o.KeepSecrets, o.ScanCache = hostLabel(), keepSecrets(), scanCache(o.SessionID)
+		o.Last = loadState()[transcriptID(o.TranscriptPath)].Last
 		res, err = sesh.Save(ctx, o)
 	}
 	if found {
-		noteSave(before, err)
+		noteSave(before, res, err)
 	}
 	return res, err
 }
@@ -473,16 +481,26 @@ func remember(tok token.Token, res *sesh.RestoreResult) bool {
 	if err != nil || v == nil {
 		return false
 	}
-	return library.Remember(cacheDir(), v, tok, res.Archive) == nil
+	if library.Remember(cacheDir(), v, tok, res.Archive) != nil {
+		return false
+	}
+	// SESH_STORE can name someone else's storage, for this command alone. The
+	// session joins the library of the vault's own storage too.
+	cfg := readConfig()
+	own := cacheDirOf(func(key string) string { return cfg[key] })
+	return cfg["store"] == "" || own == cacheDir() || library.Remember(own, v, tok, res.Archive) == nil
 }
 
 func saveSummary(r *sesh.SaveResult) string {
 	s := fmt.Sprintf("sesh saved %d messages", r.Turns)
+	files := fmt.Sprintf("%d changed and %d deleted files on %s", len(r.Manifest.Patches), len(r.Manifest.Deleted), shortID(r.Manifest.Base))
 	switch {
+	case r.Kept:
+		s += "; working copy not saved (" + r.Worktree + "), so the one saved before stays: " + files
 	case r.Worktree != "":
 		s += "; working copy not saved (" + r.Worktree + ")"
 	default:
-		s += fmt.Sprintf(", %d changed and %d deleted files on %s", len(r.Manifest.Patches), len(r.Manifest.Deleted), shortID(r.Manifest.Base))
+		s += ", " + files
 		if !r.Pushed {
 			s += " (base commit not pushed; restore needs it on the target)"
 		}
@@ -501,32 +519,32 @@ func saveSummary(r *sesh.SaveResult) string {
 }
 
 func restoreSummary(r *sesh.RestoreResult) string {
-	s := fmt.Sprintf("sesh restored %d messages from session %s (saved %s), %d bytes of history",
-		r.Turns, r.Manifest.Session, r.Manifest.SavedAt.Format(time.RFC3339), len(r.Rendered))
-	if r.Branch != "" {
-		s += fmt.Sprintf("; working copy restored on branch %s (%d changed, %d deleted files)",
-			r.Branch, len(r.Manifest.Patches), len(r.Manifest.Deleted))
-	} else {
-		s += "; working copy not restored: " + r.Worktree
-	}
-	s += "."
-	if r.Branch != "" {
-		var redacted []string
-		for _, p := range r.Manifest.Patches {
-			if r.Manifest.Redacted[archive.PatchName(p)] > 0 {
-				redacted = append(redacted, p)
-			}
-		}
-		if len(redacted) > 0 {
-			s += "\nSecrets in these files were replaced by placeholders when the session was saved: " + strings.Join(redacted, ", ")
-		}
-	}
+	s := fmt.Sprintf("sesh restored %d messages from session %s (saved %s), %d bytes of history; %s",
+		r.Turns, r.Manifest.Session, r.Manifest.SavedAt.Format(time.RFC3339), len(r.Rendered), worktreeSummary(r))
 	if r.NativeSession != "" {
 		s += "\nFor the real turns, start a new session here with: claude --resume " + r.NativeSession
 		if n := r.Resumable; n.Compactions > 0 {
 			s += fmt.Sprintf("\nIt was compacted, so Claude Code resumes it from the last compaction: %d of its %d prompts, "+
 				"with a summary of the rest. sesh show %s prints the whole conversation.", n.Loaded, n.Prompts, shortID(r.Manifest.Session))
 		}
+	}
+	return s
+}
+
+func worktreeSummary(r *sesh.RestoreResult) string {
+	if r.Branch == "" {
+		return "working copy not restored: " + r.Worktree + "."
+	}
+	s := fmt.Sprintf("working copy restored on branch %s (%d changed, %d deleted files).",
+		r.Branch, len(r.Manifest.Patches), len(r.Manifest.Deleted))
+	var redacted []string
+	for _, p := range r.Manifest.Patches {
+		if r.Manifest.Redacted[archive.PatchName(p)] > 0 {
+			redacted = append(redacted, p)
+		}
+	}
+	if len(redacted) > 0 {
+		s += "\nSecrets in these files were replaced by placeholders when the session was saved: " + strings.Join(redacted, ", ")
 	}
 	return s
 }

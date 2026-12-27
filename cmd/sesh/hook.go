@@ -88,8 +88,9 @@ func cmdHook(in io.Reader, out io.Writer) error {
 	if ev.Event == "StopFailure" || ev.Event == "Interrupt" {
 		time.Sleep(lastWrites)
 	}
-	defer lockSaves()()
-	recordHook(ev, hookKeep(ev))
+	ctx, unlock := lockSaves(context.Background())
+	defer unlock()
+	recordHook(ev, hookKeep(ctx, ev))
 	return nil
 }
 
@@ -171,11 +172,17 @@ func hookSkill(ev hookInput) (cmd, output string) {
 // Stop hook's stopReason does at any size but shows nothing in the Claude
 // app. So the restore turn gets the end of the history, for the model to
 // say where the session stopped, and the Stop hook that ends the turn
-// appends the whole history, for every turn after.
+// appends the whole history, for every turn after. A session that goes on in
+// a new container has its own history already, and lacks only the work it
+// hadn't committed.
 func hookRestore(w io.Writer, ev hookInput, target string) error {
 	res, readable, err := restoreRun(target, ev.Cwd, budget())
 	if err != nil {
 		return err
+	}
+	if res.Manifest.Session == ev.SessionID {
+		fmt.Fprintln(w, "This is the session itself, so sesh didn't add its history again; "+worktreeSummary(res))
+		return nil
 	}
 	full := res.Rendered
 	if readable {
@@ -238,7 +245,7 @@ func takePending(sessionID string) (string, bool) {
 const hookScanBudget = 3 * time.Minute
 
 // hookKeep saves the session after a turn, if a vault and store are set up.
-func hookKeep(ev hookInput) string {
+func hookKeep(ctx context.Context, ev hookInput) string {
 	v, err := loadVault()
 	if err != nil {
 		return "error: " + err.Error()
@@ -246,8 +253,8 @@ func hookKeep(ev hookInput) string {
 	if v == nil || storeURL() == "" {
 		return "not configured (no vault key or store); nothing saved"
 	}
-	// The next hook waits for this one's lock, so nothing here may run on.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// The next turn's save waits for this one.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	res, err := save(ctx, sesh.SaveOptions{
 		SessionID: ev.SessionID, TranscriptPath: ev.TranscriptPath, Dir: ev.Cwd,
